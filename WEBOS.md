@@ -21,3 +21,5 @@ Chromium 157.0.8103.38 ran the English editor from app commit `4dd5eea6fd9534d24
 - Created and reopened a temporary guest file at a 390 × 844 emulated touch viewport. A fresh guest session could not see the earlier file.
 - Changed the bound file in Files while an assignment was pending in the editor. Save detected the stale revision, preserved the newer file, and let the pending assignment be saved separately. The occupied Save As and invalid import checks also passed.
 - Five JavaScript tests, one Rust test, and 119 shared Desktop and Files checks passed. Physical phone replay and other interface languages are outside this result.
+
+The standalone equipment workflow includes repair, completed repair, loss, recovery, and retirement. These events record the time, condition, and a required reason. A loss during an assignment records the prior holder. Retired equipment keeps its attachment and history, and can still have its identifying details corrected. Use the equipment status filter for overdue loans, unavailable assets, or individual states. An item becomes overdue the day after its return date while the assignment remains open.

@@ -12,11 +12,20 @@ fn text<'a>(item: &'a Value, key: &str) -> Result<&'a str, String> {
 
 fn next_event(history: &[Value], kind: &str, fields: &Value, at: &str) -> Result<Value, String> {
     let previous = history.last();
-    let assigned = previous.is_some_and(|e| e["kind"] == "assign");
+    let prior_kind = previous
+        .and_then(|event| event["kind"].as_str())
+        .unwrap_or("");
+    let available = matches!(prior_kind, "register" | "return" | "repaired" | "recover");
+    let assigned = prior_kind == "assign";
+    let repairing = prior_kind == "repair";
     let permitted = match kind {
         "register" => previous.is_none(),
-        "assign" => previous.is_some() && !assigned,
+        "assign" | "repair" => available,
         "return" => assigned,
+        "repaired" => repairing,
+        "retire" => available || repairing,
+        "loss" => available || assigned || repairing,
+        "recover" => prior_kind == "loss",
         _ => false,
     };
     if !permitted {
@@ -32,16 +41,20 @@ fn next_event(history: &[Value], kind: &str, fields: &Value, at: &str) -> Result
     }
     let person = match kind {
         "assign" => fields["person"].as_str().unwrap_or("").trim(),
-        "return" => text(previous.unwrap_or(&Value::Null), "person")?,
+        "return" | "loss" if assigned => text(previous.unwrap_or(&Value::Null), "person")?,
         _ => "",
     };
     if kind == "assign" && person.is_empty() {
         return Err("Enter the holder’s name.".into());
     }
-    Ok(
-        json!({"kind":kind,"at":at,"condition":condition,"person":person,
-        "due":if kind=="assign"{due}else{""},"note":text(fields,"note")?.trim()}),
-    )
+    let note = text(fields, "note")?.trim();
+    if matches!(kind, "repair" | "repaired" | "retire" | "loss" | "recover") && note.is_empty() {
+        return Err("Enter a reason for this event.".into());
+    }
+    Ok(json!({
+        "kind":kind,"at":at,"condition":condition,"person":person,
+        "due":if kind=="assign"{due}else{""},"note":note
+    }))
 }
 
 fn validate(assets: &[Value]) -> Result<(), String> {
@@ -205,5 +218,49 @@ mod tests {
         assert_eq!(reopened.snapshot(), saved);
         assert_eq!(reopened.assets[0]["history"][2]["person"], "Holder");
         assert!(Register::open(&saved.replace("YQ==", "%%%")).is_err());
+    }
+
+    #[test]
+    fn equipment_loss_repair_and_retirement_are_replayed_and_guarded() {
+        let mut register = Register::open("[]").unwrap();
+        let reason = r#"{"condition":"Fair","note":"Condition was inspected"}"#;
+        register
+            .apply(
+                "unit",
+                "register",
+                r#"{"name":"Unit","serial":"U-1","location":"Depot","condition":"Good","note":""}"#,
+                AT,
+            )
+            .unwrap();
+        register
+            .apply(
+                "unit",
+                "assign",
+                r#"{"person":"Test holder","condition":"Good","note":"","due":"2026-10-31"}"#,
+                AT,
+            )
+            .unwrap();
+        assert!(register.apply("unit", "repair", reason, AT).is_err());
+        let checked_out = register.snapshot();
+        assert!(
+            register
+                .apply("unit", "loss", r#"{"condition":"Fair","note":""}"#, AT)
+                .is_err()
+        );
+        assert_eq!(register.snapshot(), checked_out);
+        register.apply("unit", "loss", reason, AT).unwrap();
+        assert!(register.apply("unit", "assign", reason, AT).is_err());
+        register.apply("unit", "recover", reason, AT).unwrap();
+        register.apply("unit", "repair", reason, AT).unwrap();
+        register.apply("unit", "repaired", reason, AT).unwrap();
+        register.apply("unit", "retire", reason, AT).unwrap();
+        let retired = register.snapshot();
+        assert!(register.apply("unit", "recover", reason, AT).is_err());
+        assert_eq!(register.snapshot(), retired);
+        let reopened = Register::open(&retired).unwrap();
+        assert_eq!(reopened.assets[0]["history"][2]["person"], "Test holder");
+        assert_eq!(reopened.assets[0]["history"][6]["kind"], "retire");
+        let impossible = retired.replacen(r#""kind":"recover""#, r#""kind":"return""#, 1);
+        assert!(Register::open(&impossible).is_err());
     }
 }
