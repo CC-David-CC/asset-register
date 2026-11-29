@@ -12,3 +12,13 @@ Run npm ci, npm test -- --maxWorkers=2 --testTimeout=30000 and npm run build. Vi
 2. Save as a .assetregister file in My files. Close the window. Sign in in a fresh browser session, open the file from Files, and check Available, the register/assignment/return history, holder, note and attachment. Edit the location, apply the change and save. Reopen and check the edit.
 3. Try saving a pending change over a separate occupied name with Save as. Verify both named files and the pending change are preserved. Save it to a free name.
 4. In Anon, register an item, save and reopen within the same guest tab. Check a fresh guest session does not list that file.
+
+## English desktop qualification
+
+Chromium 157.0.8103.38 ran the English editor from app commit `4dd5eea6fd9534d24bcd6bb1cc92d1e4fd0a4a0a` in the surface16-2 review host at `543a5372db7198daab3a2a7532509b359794dcfd`.
+
+- Launched from Office, registered equipment, assigned it, recorded its return, added an attachment and saved through My files. A fresh signed-in session reopened the history and attachment. An edit changed the saved bytes and survived another reopen.
+- Created and reopened a temporary guest file at a 390 × 844 emulated touch viewport. A fresh guest session could not see the earlier file.
+- Opened a project created in the previous JavaScript editor, edited it in the Rust/Wasm build, and reopened the recovered file in the previous editor with its holder and attachment intact.
+- Changed the bound file in Files while an assignment was pending in the editor. Save detected the stale revision, preserved the newer file, and let the pending assignment be saved separately. The occupied Save As and invalid import checks also passed.
+- Five JavaScript tests, one Rust test, and 119 shared Desktop and Files checks passed. Physical phone replay and other interface languages are outside this result.
