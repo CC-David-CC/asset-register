@@ -1,1 +1,8 @@
-{"id":"asset-register","name":"Asset Register","status":"blocked","source":"src/assets","entry":null,"build":"npm ci && npm run build","missing":["src/main.js","src/sw.js","tests/"]}
+{
+  "id": "asset-register",
+  "name": "Asset Register",
+  "entry": "index.mjs",
+  "extension": ".assetregister",
+  "schema": "asset-register/1",
+  "scopedStorage": true
+}
