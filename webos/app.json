@@ -1,0 +1,1 @@
+{"id":"asset-register","name":"Asset Register","status":"blocked","source":"src/assets","entry":null,"build":"npm ci && npm run build","missing":["src/main.js","src/sw.js","tests/"]}
