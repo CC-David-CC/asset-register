@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "Asset and Equipment Manager: track laptops, tools, warranties, assignments, maintenance, and return dates.",
+  "description": "Register equipment, assignments, returns, and attachments in editable WebOS Files projects.",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
