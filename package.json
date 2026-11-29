@@ -14,12 +14,7 @@
     "predev": "node tools/build-craft.mjs",
     "pretest": "node tools/build-craft.mjs"
   },
-  "dependencies": {
-    "lucide": "^1.28.0",
-    "qrcode-generator": "^2.0.4"
-  },
   "devDependencies": {
-    "happy-dom": "^20.11.1",
     "vite": "^8.2.0",
     "vitest": "^4.1.10"
   }
