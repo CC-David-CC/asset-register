@@ -1,6 +1,7 @@
 import {beforeAll, expect, it} from 'vitest';
 import {readFileSync} from 'node:fs';
 import {Register, initSync} from '../src/wasm/asset_register.js';
+import {equipmentCsv,equipmentRow} from '../src/report.js';
 
 beforeAll(() => initSync({module: readFileSync(new URL('../src/wasm/asset_register_bg.wasm', import.meta.url))}));
 
@@ -21,4 +22,21 @@ it('rejects invalid changes without modifying the live equipment record', () => 
   } finally {
     register.free();
   }
+});
+
+
+it('reports the same due date against each loan’s site calendar', () => {
+  const instant = new Date('2026-10-31T23:00:00.000Z');
+  const asset = (name,zone) => {
+    const site = {id:name,name,zone};
+    return {name,serial:'fixture',location:'Shelf',history:[
+      {kind:'register',site}, {kind:'assign',site,due:'2026-10-31',person:'Holder'},
+    ]};
+  };
+  const tokyo = equipmentRow(asset('Tokyo','Asia/Tokyo'),instant);
+  const west = equipmentRow(asset('West','America/Los_Angeles'),instant);
+  expect(tokyo).toMatchObject({today:'2026-11-01',late:true});
+  expect(west).toMatchObject({today:'2026-10-31',late:false});
+  expect(equipmentCsv([tokyo])).toContain('Asia/Tokyo,2026-11-01,Assigned,Holder,2026-10-31,Yes');
+  expect(equipmentCsv([tokyo])).not.toContain('West');
 });

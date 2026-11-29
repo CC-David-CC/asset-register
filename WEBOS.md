@@ -23,3 +23,10 @@ Chromium 157.0.8103.38 ran the English editor from app commit `4dd5eea6fd9534d24
 - Five JavaScript tests, one Rust test, and 119 shared Desktop and Files checks passed. Physical phone replay and other interface languages are outside this result.
 
 The standalone equipment workflow includes repair, completed repair, loss, recovery, and retirement. These events record the time, condition, and a required reason. A loss during an assignment records the prior holder. Retired equipment keeps its attachment and history, and can still have its identifying details corrected. Use the equipment status filter for overdue loans, unavailable assets, or individual states. An item becomes overdue the day after its return date while the assignment remains open.
+
+## Regional work and phone replay
+
+1. Add Tokyo with `Asia/Tokyo` and Los Angeles with `America/Los_Angeles`. Register equipment at each site. Assign both items with a return due date and compare their site and overdue filters.
+2. Return an item before transferring it. Select its destination, enter the location detail and a reason, and check the two sites in its history. Assign it again and verify that the return date uses the destination calendar.
+3. Filter by site, status, and name or serial. Export CSV and verify it matches the filtered report, including the site calendar day, due date, and overdue flag. Site definitions stay fixed once added so prior assignments and transfers retain their original calendar.
+4. Attach a small test file, save and reopen through My files in a fresh sign-in. Repeat a small guest save and reopen and verify that a fresh guest starts with empty temporary Files.

@@ -10,8 +10,42 @@ fn text<'a>(item: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| "Invalid Asset Register project.".into())
 }
 
-fn next_event(history: &[Value], kind: &str, fields: &Value, at: &str) -> Result<Value, String> {
-    let previous = history.last();
+fn site(value: &Value) -> Result<Value, String> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let id = text(value, "id")?;
+    let name = text(value, "name")?;
+    let zone = text(value, "zone")?;
+    if id.is_empty()
+        || id.len() > 64
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || name.trim().is_empty()
+        || name.chars().count() > 100
+        || zone.is_empty()
+        || zone.len() > 80
+    {
+        return Err("Invalid equipment site.".into());
+    }
+    Ok(json!({"id": id, "name": name, "zone": zone}))
+}
+
+fn current_site(history: &[Value]) -> &Value {
+    history
+        .iter()
+        .rev()
+        .find(|event| matches!(event["kind"].as_str(), Some("transfer" | "register")))
+        .map(|event| &event["site"])
+        .unwrap_or(&Value::Null)
+}
+
+fn next_event(
+    previous: Option<&Value>,
+    from: &Value,
+    kind: &str,
+    fields: &Value,
+    at: &str,
+) -> Result<Value, String> {
     let prior_kind = previous
         .and_then(|event| event["kind"].as_str())
         .unwrap_or("");
@@ -20,7 +54,7 @@ fn next_event(history: &[Value], kind: &str, fields: &Value, at: &str) -> Result
     let repairing = prior_kind == "repair";
     let permitted = match kind {
         "register" => previous.is_none(),
-        "assign" | "repair" => available,
+        "assign" | "repair" | "transfer" => available,
         "return" => assigned,
         "repaired" => repairing,
         "retire" => available || repairing,
@@ -48,13 +82,32 @@ fn next_event(history: &[Value], kind: &str, fields: &Value, at: &str) -> Result
         return Err("Enter the holder’s name.".into());
     }
     let note = text(fields, "note")?.trim();
-    if matches!(kind, "repair" | "repaired" | "retire" | "loss" | "recover") && note.is_empty() {
+    if matches!(
+        kind,
+        "repair" | "repaired" | "retire" | "loss" | "recover" | "transfer"
+    ) && note.is_empty()
+    {
         return Err("Enter a reason for this event.".into());
     }
-    Ok(json!({
+    let recorded_site = match kind {
+        "register" | "transfer" => site(&fields["site"])?,
+        _ => site(from)?,
+    };
+    let mut event = json!({
         "kind":kind,"at":at,"condition":condition,"person":person,
         "due":if kind=="assign"{due}else{""},"note":note
-    }))
+    });
+    if kind == "transfer" {
+        if recorded_site.is_null() || recorded_site["id"] == from["id"] {
+            return Err("Choose a different destination site.".into());
+        }
+        event["from_site"] = site(from)?;
+        event["location"] = json!(text(fields, "location")?.trim());
+    }
+    if !recorded_site.is_null() {
+        event["site"] = recorded_site;
+    }
+    Ok(event)
 }
 
 fn validate(assets: &[Value]) -> Result<(), String> {
@@ -76,12 +129,24 @@ fn validate(assets: &[Value]) -> Result<(), String> {
             .as_array()
             .filter(|x| !x.is_empty())
             .ok_or(invalid)?;
-        for (i, e) in history.iter().enumerate() {
+        let mut previous = None;
+        let mut current = &Value::Null;
+        for e in history {
             let at = text(e, "at")?;
             DateTime::parse_from_rfc3339(at).map_err(|_| invalid)?;
-            let expected = next_event(&history[..i], text(e, "kind")?, e, at)?;
-            if expected["person"] != e["person"] || expected["due"] != e["due"] {
+            let kind = text(e, "kind")?;
+            let expected = next_event(previous, current, kind, e, at)?;
+            if ["person", "due", "site", "from_site", "location"]
+                .iter()
+                .any(|key| expected[*key] != e[*key])
+            {
                 return Err(invalid.into());
+            }
+            if matches!(kind, "register" | "transfer") {
+                current = &e["site"];
+            }
+            if kind != "transfer" {
+                previous = Some(e);
             }
         }
         let mut files = HashSet::new();
@@ -156,7 +221,15 @@ impl Register {
                 .push(fields);
         } else if kind != "edit" {
             let history = item["history"].as_array_mut().ok_or("Invalid history.")?;
-            history.push(next_event(history, kind, &fields, at)?);
+            let previous = history
+                .iter()
+                .rev()
+                .find(|event| event["kind"] != "transfer");
+            let next = next_event(previous, current_site(history), kind, &fields, at)?;
+            history.push(next);
+            if kind == "transfer" {
+                item["location"] = json!(text(&fields, "location")?.trim());
+            }
         }
         validate(std::slice::from_ref(&item))?;
         match index {
@@ -262,5 +335,48 @@ mod tests {
         assert_eq!(reopened.assets[0]["history"][6]["kind"], "retire");
         let impossible = retired.replacen(r#""kind":"recover""#, r#""kind":"return""#, 1);
         assert!(Register::open(&impossible).is_err());
+    }
+
+    #[test]
+    fn transfers_replay_as_available_and_pin_the_loan_calendar() {
+        let tokyo = json!({"id":"tokyo","name":"Tokyo","zone":"Asia/Tokyo"});
+        let west = json!({"id":"west","name":"Los Angeles","zone":"America/Los_Angeles"});
+        let mut register = Register::open("[]").unwrap();
+        let first = json!({"name":"Unit","serial":"1","location":"Tokyo shelf","site":tokyo,
+            "condition":"Good","note":""});
+        register
+            .apply("unit", "register", &first.to_string(), AT)
+            .unwrap();
+        let movement =
+            json!({"site":west,"location":"Cabinet","note":"Move inventory","condition":"Good"});
+        register
+            .apply("unit", "transfer", &movement.to_string(), AT)
+            .unwrap();
+        assert!(
+            register
+                .apply("unit", "transfer", &movement.to_string(), AT)
+                .is_err()
+        );
+        let assign = json!({"person":"Holder","due":"2026-11-01","condition":"Good","note":""});
+        register
+            .apply("unit", "assign", &assign.to_string(), AT)
+            .unwrap();
+        let reverse =
+            json!({"site":tokyo,"location":"Shelf","note":"Reverse move","condition":"Good"});
+        assert!(
+            register
+                .apply("unit", "transfer", &reverse.to_string(), AT)
+                .is_err()
+        );
+        let saved = register.snapshot();
+        let mut invalid: Value = serde_json::from_str(&saved).unwrap();
+        invalid[0]["history"][1]["from_site"] = west;
+        assert!(Register::open(&invalid.to_string()).is_err());
+        let reopened = Register::open(&saved).unwrap();
+        assert_eq!(reopened.assets[0]["location"], "Cabinet");
+        assert_eq!(
+            reopened.assets[0]["history"][2]["site"]["zone"],
+            "America/Los_Angeles"
+        );
     }
 }
