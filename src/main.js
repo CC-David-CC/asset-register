@@ -1,5 +1,9 @@
 import './register.css';
-import {equipment,transition,conditions,readRegister,encodeBytes,decodeBytes} from './register.js';
+import initialize, {Register} from './wasm/asset_register.js';
+import wasmUrl from './wasm/asset_register_bg.wasm?url';
+import {conditions,encodeBytes,decodeBytes} from './register.js';
+
+const runtime = initialize({module_or_path: wasmUrl});
 
 function node(tag,text,attrs={}) {
   const element=document.createElement(tag);
@@ -22,7 +26,13 @@ const date=new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'shor
 const labels={register:'Registered',assign:'Assigned',return:'Returned'};
 
 window.mountJsonProject({app:'asset-register',version:1,async prepare(doc,session){
-  const assets=doc?readRegister(doc):[];
+  await runtime;
+  const register = new Register(JSON.stringify(doc ? doc.assets : []));
+  let assets = JSON.parse(register.snapshot());
+  function apply(id, kind, fields) {
+    register.apply(id, kind, JSON.stringify(fields), new Date().toISOString());
+    assets = JSON.parse(register.snapshot());
+  }
   let selected=assets[0]?.id,changed,pending=false,uploading=false,active=false;
   const find=()=>assets.find(asset=>asset.id===selected);
   function render(){
@@ -59,7 +69,7 @@ window.mountJsonProject({app:'asset-register',version:1,async prepare(doc,sessio
         try {
           const data=encodeBytes(new Uint8Array(await f.arrayBuffer()));
           if(!active)return;
-          item.attachments.push({id:crypto.randomUUID(),name:f.name,type:f.type,size:f.size,data});
+          apply(item.id, 'attach', {id:crypto.randomUUID(),name:f.name,type:f.type,size:f.size,data});
           changed();render();
         }finally{uploading=false;}
       };
@@ -91,20 +101,17 @@ window.mountJsonProject({app:'asset-register',version:1,async prepare(doc,sessio
       e.preventDefault();
       const values=Object.fromEntries(new FormData(box));
       try {
-        if(metadata){
-          const updated=equipment(values,edit?item:null,assets);
-          if(edit)assets[assets.indexOf(item)]=updated;
-          else {updated.history=transition([],kind,values);assets.push(updated);}
-          selected=updated.id;
-        }else item.history=transition(item.history,kind,values);
+        const id = kind === 'register' ? crypto.randomUUID() : item.id;
+        apply(id, kind, values);
+        selected = id;
         pending=false;changed();render();
-      }catch(err){error.textContent=err.message;}
+      }catch(err){error.textContent=err.message ?? String(err);}
     };
     box.querySelector('input,select').focus();
   }
   return {
     activate(dirty){changed=dirty;active=true;render();},
-    dispose(){active=false;},
+    dispose(){active=false;register.free();},
     snapshot(){
       if(pending || uploading)throw Error('Finish the open form or attachment before saving the register.');
       return {assets};
