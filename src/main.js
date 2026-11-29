@@ -1,7 +1,8 @@
 import './register.css';
 import initialize, {Register} from './wasm/asset_register.js';
 import wasmUrl from './wasm/asset_register_bg.wasm?url';
-import {conditions,encodeBytes,decodeBytes} from './register.js';
+import {encodeBytes,decodeBytes} from './attachments.js';
+const conditions = ['Good', 'Fair', 'Damaged'];
 
 const runtime = initialize({module_or_path: wasmUrl});
 

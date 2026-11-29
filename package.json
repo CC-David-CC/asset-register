@@ -11,7 +11,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "prebuild": "node tools/build-craft.mjs",
-    "predev": "node tools/build-craft.mjs"
+    "predev": "node tools/build-craft.mjs",
+    "pretest": "node tools/build-craft.mjs"
   },
   "dependencies": {
     "lucide": "^1.28.0",

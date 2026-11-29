@@ -6,7 +6,7 @@ Use **Save As** to create an editable `.assetregister` project in **My files**. 
 
 ## Build and review
 
-This review branch runs the equipment lifecycle, project validation, and editable register state in Rust compiled to WebAssembly. The JavaScript interface calls that module and connects it to WebOS Files. Catalog integration and physical phone qualification are pending. The [published JavaScript baseline](https://github.com/CC-David-CC/asset-register/tree/webos/integration) remains available.
+The WebOS editor runs the equipment lifecycle, project validation, and editable register state in Rust compiled to WebAssembly. The JavaScript interface calls that module and connects it to WebOS Files. Catalog integration and physical phone qualification are pending.
 
 With Rust 1.100.0, the wasm32-unknown-unknown target, wasm-bindgen-cli 0.2.129 and Node 24.22.3, run:
 

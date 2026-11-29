@@ -159,7 +159,7 @@ mod tests {
     use super::*;
     const AT: &str = "2026-11-01T12:00:00.000Z";
     #[test]
-    fn round_trip_preserves_old_document_fields_and_failed_edits() {
+    fn saved_register_reopens_and_failed_edits_are_atomic() {
         let mut r = Register::open("[]").unwrap();
         r.apply(
             "meter",
