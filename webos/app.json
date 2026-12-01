@@ -4,5 +4,7 @@
   "entry": "index.mjs",
   "extension": ".assetregister",
   "schema": "asset-register/1",
-  "scopedStorage": true
+  "scopedStorage": true,
+  "teamProjects": true,
+  "teamProjectHint": "The team receives the whole register, including histories and attachments. Editors can add events and correct equipment details."
 }

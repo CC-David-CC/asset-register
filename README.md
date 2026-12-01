@@ -17,7 +17,7 @@ npm test -- --run
 npm run build
 ```
 
-The build produces the editor assets in `dist/`. Running the editor requires the WebOS Desktop document host, which supplies file dialogs, revision checks, and session storage. The account-preview release and physical phone replay for this database integration are pending. [Host contract, file format, and phone replay](WEBOS.md)
+The build produces the editor assets in `dist/`. Running the editor requires the WebOS Desktop document host, which supplies file dialogs, revision checks, and session storage. Designated WebOS accounts can use the private register on ksu.codes. The team preview adds working copies for managers and assigned workers. Physical phone qualification is pending. [Host contract, file format, and phone replay](WEBOS.md)
 
 ## Origin and license
 
