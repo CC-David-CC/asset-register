@@ -6,7 +6,7 @@ Use **Save As** to create an editable `.assetregister` project in **My files**. 
 
 ## Build and review
 
-The WebOS editor runs the equipment lifecycle, project validation, and editable register state in Rust compiled to WebAssembly. The JavaScript interface calls that module and connects it to WebOS Files. Catalog integration and physical phone qualification are pending.
+The WebOS editor runs the equipment lifecycle, project validation, and editable register state in Rust compiled to WebAssembly. The JavaScript interface calls that module and connects it to WebOS Files. The PostgreSQL server module reconstructs signed-in projects from equipment, site, event, loan, placement, transfer and attachment rows tied to each Files revision. Anon uses the existing guest Files session.
 
 With Rust 1.100.0, the wasm32-unknown-unknown target, wasm-bindgen-cli 0.2.129 and Node 24.22.3, run:
 
@@ -17,7 +17,7 @@ npm test -- --run
 npm run build
 ```
 
-The build produces the editor assets in `dist/`. Running the editor requires the WebOS Desktop document host, which supplies file dialogs, revision checks, and session storage. The integrated review desktop is local to surface16-2. [Host contract, file format, and phone replay](WEBOS.md)
+The build produces the editor assets in `dist/`. Running the editor requires the WebOS Desktop document host, which supplies file dialogs, revision checks, and session storage. The account-preview release and physical phone replay for this database integration are pending. [Host contract, file format, and phone replay](WEBOS.md)
 
 ## Origin and license
 

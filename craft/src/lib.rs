@@ -205,7 +205,7 @@ impl Register {
                     a["id"] != id
                         && a["serial"]
                             .as_str()
-                            .is_some_and(|s| s.to_lowercase() == serial.to_lowercase())
+                            .is_some_and(|s| s.trim().to_lowercase() == serial.to_lowercase())
                 })
             {
                 return Err("That serial number is already registered.".into());
@@ -335,6 +335,19 @@ mod tests {
         assert_eq!(reopened.assets[0]["history"][6]["kind"], "retire");
         let impossible = retired.replacen(r#""kind":"recover""#, r#""kind":"return""#, 1);
         assert!(Register::open(&impossible).is_err());
+    }
+
+    #[test]
+    fn register_checks_serials_with_whitespace_from_imports() {
+        let mut register = Register::open("[]").unwrap();
+        let fields = json!({"name":"Scanner","serial":"ABC1","location":"Shelf","condition":"Good","note":""});
+        register.apply("first", "register", &fields.to_string(), AT).unwrap();
+        let mut exported = register.assets.clone();
+        exported[0]["serial"] = json!("\u{a0}ABC1\t");
+        let mut imported = Register::open(&json!(exported).to_string()).unwrap();
+        let before = imported.snapshot();
+        assert!(imported.apply("second", "register", &fields.to_string(), AT).is_err());
+        assert_eq!(imported.snapshot(), before);
     }
 
     #[test]
