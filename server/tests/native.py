@@ -10,7 +10,7 @@ from uuid import uuid4
 import psycopg
 
 
-def verify(database, projects):
+def verify(database, projects, generated=False):
     if not database.startswith('webos_qa_assets_'):
         raise ValueError('A private Asset Register qualification database is required')
     checks = []
@@ -60,7 +60,12 @@ def verify(database, projects):
                 f'{previous[0]}.{previous[1]}' if previous else None)).fetchone()
 
         def open_file(path, rev):
-            return json.loads(sql('SELECT webos_assets.open_native(%s,%s,%s)',([path],*rev[:2])).fetchone()[0])
+            model=json.loads(sql('SELECT webos_assets.open_native(%s,%s,%s)',([path],*rev[:2])).fetchone()[0])
+            if generated:
+                rendered,=sql('SELECT webos_files.open_generated(%s,%s,%s)',([path],*rev[:2])).fetchone()
+                assert rendered is not None and sha256(rendered).hexdigest()==rev[2]
+                assert json.loads(rendered)==model
+            return model
 
         manager, worker, ordinary = [account(admitted) for admitted in (True,True,False)]
         filename='Equipment.assetregister'
@@ -164,5 +169,11 @@ def verify(database, projects):
                        'Two account homes retained distinct Files item IDs',
                        'A stale writer can keep its independent recovered copy',
                        'The original stays readable after every rejected import'])
+        if generated:
+            revisions, generated_count=sql("""SELECT count(*),count(*) FILTER(WHERE r.codec='asset-register/1-json-1'
+                AND r.opaque_digest IS NULL) FROM webos_files.revision r
+                WHERE (r.subject,r.id)=(%s,%s)""",(manager[0],newer[0])).fetchone()
+            assert revisions==generated_count==newer[1]
+            checks.append('Signed-in accepts and reopens generated revisions without stored project references')
         db.rollback()
     return {'checks':checks,'seconds':timings,'reconstructed':result}

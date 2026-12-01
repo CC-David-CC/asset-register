@@ -10,8 +10,8 @@ from uuid import uuid4
 import psycopg
 
 
-def verify(database,clean):
-    if not database.startswith('webos_qa_asset_'):
+def verify(database,clean,generated=False):
+    if not database.startswith(('webos_qa_asset_','webos_qa_assets_')):
         raise ValueError('Disposable Asset Register database required')
     results=[]
     with psycopg.connect(dbname=database) as db:
@@ -63,7 +63,7 @@ def verify(database,clean):
             return f'{rev[0]}.{rev[1]}'
 
         def save(name,doc,prev=None):
-            b=json.dumps(doc,ensure_ascii=False).encode()
+            b=doc if isinstance(doc,bytes) else json.dumps(doc,ensure_ascii=False).encode()
             return sql("SELECT * FROM webos_files.accept_file(%s,%s,%s,%s,%s)",
                 ([name],prev[2] if prev else None,b,sha256(b).hexdigest(),token(prev) if prev else None)).fetchone()
 
@@ -189,5 +189,40 @@ def verify(database,clean):
                         'Both saved versions survive the conflict',
                         'Delivered copies reopen after the grant ends',
                         'The unrelated business retains its original LAP-07 register'])
+        if generated:
+            assert one("""SELECT count(*) FROM webos_files.revision WHERE (subject,id)=(%s,%s)
+                AND codec='asset-register/1-json-1' AND opaque_digest IS NULL""",manager[0],home[0])==3
+            earlier='Earlier facilities register.assetregister'
+            good='Earlier accepted repair.assetregister'
+            bad='Earlier altered history.assetregister'
+            source_bytes=json.dumps(clean,ensure_ascii=False,indent=2).encode()
+            proposal_bytes=json.dumps(repaired,ensure_ascii=False,indent=2).encode()
+            sql("DELETE FROM webos_files.project_extension WHERE extension='.assetregister'")
+            with session(manager):
+                earlier_base=save(earlier,source_bytes)
+                earlier_project=share(earlier,'edit',earlier_base)
+            with session(worker):
+                take(earlier_project,good,uuid4())
+                earlier_repair=save(good,proposal_bytes,info(good))
+                take(earlier_project,bad,uuid4())
+                changed=deepcopy(repaired)
+                changed['assets'][0]['history'][2]['note']='Rewritten custody record'
+                earlier_bad=save(bad,changed,info(bad))
+            sql("INSERT INTO webos_files.project_extension VALUES('.assetregister','asset-register/1-json-1')")
+            with session(worker):
+                deny('An older proposal cannot rewrite custody during conversion','42501',
+                    lambda:submit(earlier_project,bad,earlier_bad,earlier_base))
+                accepted=submit(earlier_project,good,earlier_repair,earlier_base)
+                assert accepted==f'{earlier_base[0]}.2'
+                assert submit(earlier_project,good,earlier_repair,earlier_base)==accepted
+            with session(manager):
+                latest=info(earlier)
+                assert token(latest)==accepted and read(earlier,latest)==repaired
+            assert sql("""SELECT codec,opaque_digest,actor FROM webos_files.revision
+                WHERE (subject,id,ordinal)=(%s,%s,2)""",(manager[0],earlier_base[0])).fetchone()==(
+                    'asset-register/1-json-1',None,worker[0])
+            for who,revision,body in ((manager[0],earlier_base,source_bytes),(worker[0],earlier_repair,proposal_bytes)):
+                assert one('SELECT webos_files.revision_bytes(%s,%s,%s)',who,*revision[:2])==body
+            results.append('One new generated manager revision retains the original actor and both earlier wire forms')
         db.rollback()
     return results
