@@ -10,10 +10,12 @@ from uuid import uuid4
 import psycopg
 
 
-def verify(database,clean,generated=False):
+def verify(database,clean,generated=False,catalog=False):
     if not database.startswith(('webos_qa_asset_','webos_qa_assets_')):
         raise ValueError('Disposable Asset Register database required')
     results=[]
+    items={}
+    current_subject=None
     with psycopg.connect(dbname=database) as db:
         sql=db.execute
         epochs=sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t CROSS JOIN webos_files.admission_authority a').fetchone()
@@ -32,6 +34,8 @@ def verify(database,clean,generated=False):
 
         @contextmanager
         def session(creds):
+            nonlocal current_subject
+            current_subject=creds[0]
             with db.transaction():
                 sql('SET LOCAL ROLE webos_live_files')
                 assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
@@ -57,29 +61,55 @@ def verify(database,clean,generated=False):
             results.append(label)
 
         def info(name):
+            if catalog:
+                return catalog_record(sql('SELECT * FROM webos_assets.open_project(%s,NULL)',
+                                          (items[current_subject,name],)).fetchone())
             return sql('SELECT * FROM webos_files.file_info(%s)',([name],)).fetchone()
+
+        def catalog_record(row):
+            return row[0],int(row[2].split('.')[1]),row[3],row[4]
 
         def token(rev):
             return f'{rev[0]}.{rev[1]}'
 
         def save(name,doc,prev=None):
             b=doc if isinstance(doc,bytes) else json.dumps(doc,ensure_ascii=False).encode()
+            if catalog:
+                item=prev[0] if prev else uuid4()
+                row=sql('SELECT * FROM webos_assets.save_project(%s,%s,%s,%s)',
+                        (item,name,token(prev) if prev else None,b)).fetchone()
+                items[current_subject,name]=item
+                return catalog_record(row)
             return sql("SELECT * FROM webos_files.accept_file(%s,%s,%s,%s,%s)",
                 ([name],prev[2] if prev else None,b,sha256(b).hexdigest(),token(prev) if prev else None)).fetchone()
 
         def share(name,permission,rev):
+            if catalog:
+                return one("SELECT webos_teams.share_app_document('asset-register',%s,%s,%s,%s,%s)",
+                           team,rev[0],token(rev),worker[0],permission)
             return one("SELECT webos_teams.share_document('asset-register',%s,%s,%s,%s,%s)",team,[name],token(rev),worker[0],permission)
 
         def take(target,name,key):
+            if catalog:
+                item=one("SELECT webos_teams.take_app_document('asset-register',%s,%s,%s,%s)",team,target,name,key)
+                items[current_subject,name]=item
+                return item
             return one("SELECT webos_teams.take_document('asset-register',%s,%s,%s,%s)",team,target,name,key)
 
         def submit(target,name,rev,base):
+            if catalog:
+                return one("SELECT webos_teams.submit_app_document('asset-register',%s,%s,%s,%s,%s)",
+                           team,target,rev[0],token(rev),token(base))
             return one("SELECT webos_teams.submit_document('asset-register',%s,%s,%s,%s,%s)",team,target,[name],token(rev),token(base))
 
         def projects():
+            if catalog:
+                return sql("SELECT name,permission FROM webos_teams.document_sources('asset-register') WHERE catalog").fetchall()
             return sql("SELECT name,permission FROM webos_teams.documents('asset-register')").fetchall()
 
         def read(name,rev):
+            if catalog:
+                return json.loads(sql('SELECT * FROM webos_assets.open_project(%s,%s)',(rev[0],token(rev))).fetchone()[5])
             return json.loads(one('SELECT webos_assets.open_native(%s,%s,%s)',[name],*rev[:2]))
 
         manager,worker,other=account(),account(),account()
@@ -97,6 +127,9 @@ def verify(database,clean,generated=False):
         with session(manager):
             one('SELECT webos_teams.create_business(%s,%s)',team,'Facilities rehearsal')
             home=save(name,clean)
+            if catalog:
+                assert [catalog_record(row) for row in sql('SELECT * FROM webos_assets.list_projects(NULL)')]==[home]
+                deny('The catalog rejects a different application document','22023',lambda:save(name,{**clean,'app':'hiring'},home))
             deny('Sharing requires current business membership','42501',lambda:share(name,'read',home))
             one('SELECT webos_teams.set_worker(%s,%s,true)',team,worker[0])
             target=share(name,'read',home)
@@ -109,6 +142,8 @@ def verify(database,clean,generated=False):
             deny('Same serial and project ID at another business grant no access','42501',lambda:take(target,local,uuid4()))
         with session(worker):
             assert projects()==[(name,'read')]
+            if catalog:
+                deny('A working-copy grant cannot open a known owner project directly','WF404',lambda:read(name,home))
             deny('Raw team editions are private','42501',lambda:sql('TABLE webos_assets.team_edition'))
             deny('Raw custody facts are private','42501',lambda:sql('SELECT * FROM webos_assets.custody_facts(1)'))
             key=uuid4()
@@ -156,6 +191,8 @@ def verify(database,clean,generated=False):
             latest=info(name)
             assert token(latest)==accepted and latest[1]==2 and read(name,latest)==repaired
             owner_edit=save(name,assigned,latest)
+            if catalog:
+                deny('A stale owner save cannot undo accepted custody','WF409',lambda:save(name,repaired,latest))
         with session(worker):
             deny('Manager reassignment wins over an old working copy','WF409',lambda:submit(target,old,pending,latest))
             assert read(old,pending)['assets'][0]['history'][-1]['kind']=='loss'
@@ -163,10 +200,20 @@ def verify(database,clean,generated=False):
             take(target,current,uuid4())
             current_rev=info(current)
             assert read(current,current_rev)==assigned
+            if catalog:
+                returned=append(assigned,'return','Returned to facilities','Mika Lane')
+                returned_copy=save(current,returned,current_rev)
+                new_accepted=submit(target,current,returned_copy,owner_edit)
+                assert new_accepted==f'{home[0]}.4' and submit(target,current,returned_copy,owner_edit)==new_accepted
         with session(manager):
+            if catalog:
+                owner_edit=info(name)
+                assert token(owner_edit)==new_accepted and read(name,owner_edit)==returned
+                results.append('A worker return clears the current checkout and retains all earlier custody facts')
             assert share(name,'none',owner_edit)==target
         with session(worker):
-            assert projects()==[] and read(local,edit)==repaired and read(current,current_rev)==assigned
+            assert projects()==[] and read(local,edit)==repaired
+            assert read(current,returned_copy if catalog else current_rev)==(returned if catalog else assigned)
             deny('Withdrawing edit denies prior submission receipt replay','42501',lambda:submit(target,local,edit,home))
             deny('Withdrawing read denies repeated working copy request','42501',lambda:take(target,local,key))
         with session(manager):
@@ -182,7 +229,7 @@ def verify(database,clean,generated=False):
         with session(other):
             assert token(info(name))==token(collision)
         events=sql('SELECT ordinal,actor FROM webos_files.revision WHERE (subject,id)=(%s,%s) ORDER BY ordinal',(manager[0],home[0])).fetchall()
-        assert events==[(1,manager[0]),(2,worker[0]),(3,manager[0])]
+        assert events==[(1,manager[0]),(2,worker[0]),(3,manager[0])]+([(4,worker[0])] if catalog else [])
         results.extend(['The actor for the accepted repair is the authenticated worker',
                         'The later holder is recorded separately from the manager who assigned it',
                         'Duplicate delivery produces one accepted revision',
@@ -191,7 +238,13 @@ def verify(database,clean,generated=False):
                         'The unrelated business retains its original LAP-07 register'])
         if generated:
             assert one("""SELECT count(*) FROM webos_files.revision WHERE (subject,id)=(%s,%s)
-                AND codec='asset-register/1-json-1' AND opaque_digest IS NULL""",manager[0],home[0])==3
+                AND codec='asset-register/1-json-1' AND opaque_digest IS NULL""",manager[0],home[0])==(4 if catalog else 3)
+        if catalog:
+            assert one('''SELECT count(*) FROM webos_files.revision r WHERE (r.subject,r.id)=(%s,%s)
+                AND NOT EXISTS(SELECT FROM webos_files.location l WHERE (l.subject,l.id)=(r.subject,r.id))
+                AND NOT EXISTS(SELECT FROM webos_files.content b WHERE b.digest=r.digest)''',manager[0],home[0])==4
+            results.append('All four catalog revisions regenerate from custody rows without whole-project blobs')
+        if generated and not catalog:
             earlier='Earlier facilities register.assetregister'
             good='Earlier accepted repair.assetregister'
             bad='Earlier altered history.assetregister'

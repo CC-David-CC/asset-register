@@ -9,8 +9,8 @@ Run npm ci, npm test -- --maxWorkers=2 --testTimeout=30000 and npm run build. Vi
 ## Physical phone replay
 
 1. Open Office → Asset Register. Register a test item with a serial and location. Assign it to a test holder, choose a return due date and add a condition note. Record its return and attach a test document.
-2. Save as a .assetregister file in My files. Close the window. Sign in in a fresh browser session, open the file from Files, and check Available, the register/assignment/return history, holder, note and attachment. Edit the location, apply the change and save. Reopen and check the edit.
-3. Try saving a pending change over a separate occupied name with Save as. Verify both named files and the pending change are preserved. Save it to a free name.
+2. Save the register in Asset Register. Close it, sign in again and open it from the app. Check Available, the assignment and return history, holder, note and attachment. Use **Save as** for a practice copy, edit its location, save and reopen it.
+3. Download the native backup and open the named `.assetregister` through My files. Try a stale save from a second app window and keep its pending changes as a separate project.
 4. In Anon, register an item, save and reopen within the same guest tab. Check a fresh guest session does not list that file.
 
 ## English desktop qualification
@@ -43,7 +43,7 @@ Opened native projects preserve timestamp spelling, site references, equipment o
 
 ## Team equipment registers
 
-A manager opens a saved register, chooses **Team projects** and selects an existing business, worker and permission. **Read** lets a worker keep a copy in My files. **Edit** also lets that worker submit a saved change against the copy's accepted base revision. This shares all equipment, sites, history and attachments in the selected file. The manager can withdraw its grant independently of the worker's other projects.
+A manager opens a saved register, chooses **Team projects** and selects an existing business, worker and permission. **Read** lets the worker keep a copy. **Edit** also lets that worker submit a saved change against the copy's accepted base revision. This shares the equipment, sites, history and attachments in the selected project. The manager can withdraw its grant independently of the worker's other projects.
 
 A submitted working copy may correct equipment details, add equipment, append events and add attachments. PostgreSQL checks the complete native project and preserves each earlier event, attachment, site and equipment identity in its original position. Prior checkouts retain their borrower even when a different person records a repair. Files records the authenticated operator on the accepted revision. A duplicate submission returns its receipt. If the manager saved another revision or withdrew the grant, the worker keeps their private copy.
 
@@ -52,3 +52,5 @@ The team edition view exposes the existing snapshot's project identity to the We
 Migration 005 rebuilds each device's history and attachments from that device's indexed rows. A 2,003-device fixture covers three sites, 6,009 events and 118 references to one attachment payload. The Files gateway retains its existing statement timeout.
 
 Migration 006 registers the existing `.assetregister` format with the shared Files codec. A new signed-in save writes the equipment, custody, sites and attachment references to PostgreSQL. My files generates the editable document for the accepted revision. Original uploaded attachments and earlier archived project bytes retain their digests. The custody check still rejects a worker's attempt to rewrite earlier events or attachments, including when a saved working copy was created before the conversion.
+
+Migration 007 exposes the same equipment codec through the signed-in app catalog. A title is attached to the immutable owner and item key. The saved edition keeps the same role, revision and custody checks for an app project or a named file. A manager can share a catalog register and a worker can take it and return equipment without a Files path. The worker's authenticated subject and accepted revision identify that contribution independently of the fictional holder in the custody history.
