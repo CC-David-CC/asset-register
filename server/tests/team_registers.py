@@ -1,4 +1,5 @@
 """Exercise Asset Register working copies and authenticated contributions with the production Files role."""
+from base64 import b64encode, b64decode
 from contextlib import contextmanager
 from copy import deepcopy
 from hashlib import sha256
@@ -10,14 +11,26 @@ from uuid import uuid4
 import psycopg
 
 
-def verify(database,clean,generated=False,catalog=False):
-    if not database.startswith(('webos_qa_asset_','webos_qa_assets_')):
+def verify(database,clean,generated=False,catalog=False,*,retirement=False,migration=None,devices=None):
+    if retirement:
+        expected_database,expected_count = (
+            ('webos_qa_retired_wiki_package01',224) if migration else ('webos_qa_retired_asset_package01',225)
+        )
+        if database != expected_database or devices is None:
+            raise ValueError('Use the isolated retirement restore and the Devices fixture')
+    elif not database.startswith(('webos_qa_asset_','webos_qa_assets_')):
         raise ValueError('Disposable Asset Register database required')
     results=[]
     items={}
     current_subject=None
     with psycopg.connect(dbname=database) as db:
         sql=db.execute
+        if retirement:
+            assert sql('SELECT count(*) FROM webos_release.migration').fetchone() == (expected_count,)
+            if migration:
+                sql('SET LOCAL ROLE webos_live_migrator')
+                sql(migration)
+                sql('RESET ROLE')
         epochs=sql('SELECT t.epoch::text,a.epoch::text FROM webos_files.tree_authority t CROSS JOIN webos_files.admission_authority a').fetchone()
 
         def account():
@@ -33,7 +46,7 @@ def verify(database,clean,generated=False,catalog=False):
             return (who,sid,x,y,*epochs)
 
         @contextmanager
-        def session(creds):
+        def session(creds,ready=True):
             nonlocal current_subject
             current_subject=creds[0]
             with db.transaction():
@@ -41,7 +54,7 @@ def verify(database,clean,generated=False,catalog=False):
                 assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
                 for k,v in zip(('subject','session','key_x','key_y','tree_epoch','admission_epoch'),creds,strict=True):
                     sql('SELECT set_config(%s,%s,true)',('webos_files.'+k,v))
-                if sql('SELECT webos_files.open_home()').fetchone()==('pending',):
+                if ready and sql('SELECT webos_files.open_home()').fetchone()==('pending',):
                     sql("SELECT webos_files.finish_tree_home(ARRAY['Documents'])")
                 yield
                 sql('RESET ROLE')
@@ -277,5 +290,108 @@ def verify(database,clean,generated=False,catalog=False):
             for who,revision,body in ((manager[0],earlier_base,source_bytes),(worker[0],earlier_repair,proposal_bytes)):
                 assert one('SELECT webos_files.revision_bytes(%s,%s,%s)',who,*revision[:2])==body
             results.append('One new generated manager revision retains the original actor and both earlier wire forms')
+        if retirement:
+            def with_private_attachment(doc):
+                private=deepcopy(doc)
+                data=('Private receipt '+uuid4().hex).encode()
+                private['assets'][0]['attachments'].append({
+                    'id':str(uuid4()),'name':'Private receipt.txt','type':'text/plain',
+                    'size':len(data),'data':b64encode(data).decode(),
+                })
+                return private,sha256(data).hexdigest()
+
+            def purge():
+                with db.transaction():
+                    sql('SET LOCAL ROLE webos_live_renewal')
+                    assert sql('SELECT rolsuper,rolbypassrls FROM pg_roles WHERE rolname=current_user').fetchone()==(False,False)
+                    stats=one('SELECT webos_credit.purge_retired_files(%s)',manager[0])
+                    sql('RESET ROLE')
+                    return stats
+
+            retiring='Retiring facilities register.assetregister'
+            private_doc,private_digest=with_private_attachment(devices)
+            old_draft,draft_digest=with_private_attachment(clean)
+            with session(manager):
+                pending_draft=save(retiring,old_draft)
+                offered=save(retiring,clean,pending_draft)
+                surviving=share(retiring,'edit',offered)
+                personal=save('Private site equipment.assetregister',private_doc)
+                private_doc['assets'][0]['name']='Reconciled private inventory'
+                updated_personal=save('Private site equipment.assetregister',private_doc,personal)
+                assert updated_personal[1]==2
+                deny('Files cannot invoke the private custody deleter','42501',
+                     lambda:one('SELECT webos_assets.purge_private_project(%s,%s)',manager[0],personal[0]))
+            new_copy='New custody contribution.assetregister'
+            with session(worker):
+                take(surviving,new_copy,uuid4())
+                proposal=save(new_copy,repaired,info(new_copy))
+                submitted=submit(surviving,new_copy,proposal,offered)
+                assert submitted==f'{offered[0]}.3' and submit(surviving,new_copy,proposal,offered)==submitted
+            deny('Renewal cannot purge the active manager’s equipment','42501',purge)
+
+            # Retire after the earlier project was closed. Keep its receipts
+            # independently of the original team binding and owner listing.
+            owner_list='app_project' if catalog else 'location'
+            sql(f'DELETE FROM webos_files.{owner_list} WHERE (subject,id)=(%s,%s)',(manager[0],home[0]))
+            if catalog:
+                sql('DELETE FROM webos_teams.project WHERE (business,project)=(%s,%s)',(team,target))
+            assert not one('SELECT EXISTS(SELECT FROM webos_teams.project WHERE project=%s)',target)
+
+            charge=str(uuid4())
+            one('SELECT webos_credit.finish_signup(%s)',manager[0])
+            one("SELECT webos_ledger.reserve_charge(%s,%s,9801,'Synthetic prior charge')",charge,manager[0])
+            one("SELECT webos_ledger.finish_charge(%s,%s,'posted')",charge,manager[0])
+            due=one('UPDATE webos_credit.account_lifetime SET paid_through='
+                    'floor(extract(epoch FROM clock_timestamp()))-60 WHERE subject=%s RETURNING paid_through',manager[0])
+            with db.transaction():
+                sql('SET LOCAL ROLE webos_live_renewal')
+                assert one('SELECT webos_credit.process_due(%s,%s)',manager[0],due)=='retiring'
+                assert one('SELECT webos_credit.process_due(%s,%s)',manager[0],due)=='skipped'
+                sql('RESET ROLE')
+            swept=purge()
+            assert (swept['removed'],swept['content'],swept['deferred'])==(1,2,0),swept
+            assert not one('SELECT EXISTS(SELECT FROM webos_files.content WHERE digest IN (%s,%s))',private_digest,draft_digest)
+            assert not one('SELECT EXISTS(SELECT FROM webos_assets.snapshot WHERE (subject,item)=(%s,%s))',manager[0],personal[0])
+            assert sql('SELECT ordinal FROM webos_files.revision WHERE (subject,id)=(%s,%s) ORDER BY ordinal',
+                       (manager[0],offered[0])).fetchall()==[(2,),(3,)]
+            results.append('Private inventory and unissued draft facts and attachment bytes are removed')
+
+            retry=purge()
+            assert retry==dict(removed=0,directories=0,content=0,preserved=swept['preserved'],deferred=0),retry
+            results.append('Asset Register cleanup is idempotent')
+            for before,receipt in ((home,edit),(offered,proposal)):
+                assert sql("""
+                    SELECT b.token,b.digest,a.token,a.digest,r.actor,
+                           encode(sha256(webos_files.revision_bytes(a.subject,a.id,a.ordinal)),'hex')
+                    FROM webos_teams.submission s JOIN webos_exchange.revision_info b ON b.revision=s.base
+                    JOIN webos_exchange.revision_info a ON a.revision=s.accepted
+                    JOIN webos_files.revision r ON (r.subject,r.id,r.ordinal)=(a.subject,a.id,a.ordinal)
+                    WHERE (b.subject,b.id,b.ordinal)=(%s,%s,%s)
+                    """,(manager[0],*before[:2])).fetchall()==[
+                        (token(before),before[2],f'{before[0]}.{before[1]+1}',receipt[2],worker[0],receipt[2])
+                    ]
+            results.append('Signed repair receipts keep the exact accepted digest and actor even after a project closes')
+            with session(manager,ready=False):
+                deny('Retired owner cannot reopen their Files through the prior session','42501',
+                     lambda:one('SELECT webos_files.open_home()'))
+            with session(worker):
+                assert (retiring,'read') in projects()
+                reopened='Equipment after retirement.assetregister'
+                take(surviving,reopened,uuid4())
+                after=info(reopened)
+                assert after[2]==proposal[2] and read(reopened,after)==repaired
+                assert read(new_copy,proposal)==repaired
+                deny('Retirement converts the former edit grant to read-only','42501',
+                     lambda:submit(surviving,new_copy,proposal,offered))
+                deny('Known closed project ID cannot recover a new copy','42501',
+                     lambda:take(target,'Closed equipment register.assetregister',uuid4()))
+            original=b64decode(clean['assets'][0]['attachments'][0]['data'],validate=True)
+            assert one('SELECT bytes FROM webos_files.content WHERE digest=%s',sha256(original).hexdigest())==original
+            results.append('Authorized archive copy retains the full equipment history and original attachment')
+            with session(other):
+                assert read(name,collision)==clean
+                deny('The unrelated owner still cannot open the shared register','42501',
+                     lambda:take(surviving,'Unrelated equipment archive.assetregister',uuid4()))
+            sql('SET CONSTRAINTS ALL IMMEDIATE')
         db.rollback()
     return results
