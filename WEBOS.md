@@ -8,7 +8,7 @@ Run npm ci, npm test -- --maxWorkers=2 --testTimeout=30000 and npm run build. Vi
 
 ## Physical phone replay
 
-1. Open Office → Asset Register. Register a test item with a serial and location. Assign it to a test holder, choose a return due date and add a condition note. Record its return and attach a test document.
+1. Open Management → Assets & Inventory → Asset Register. Register a test item with a serial and location. Assign it to a test holder, choose a return due date and add a condition note. Record its return and attach a test document.
 2. Save the register in Asset Register. Close it, sign in again and open it from the app. Check Available, the assignment and return history, holder, note and attachment. Use **Save as** for a practice copy, edit its location, save and reopen it.
 3. Download the native backup and open the named `.assetregister` through My files. Try a stale save from a second app window and keep its pending changes as a separate project.
 4. In Anon, register an item, save and reopen within the same guest tab. Check a fresh guest session does not list that file.

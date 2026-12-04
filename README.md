@@ -1,6 +1,6 @@
 # Asset Register for WebOS
 
-Register equipment, record who holds it and when it is due back, and keep its condition, return history, and supporting documents together. Open **Office → Asset Register** in the integrated WebOS desktop.
+Register equipment, record who holds it and when it is due back, and keep its condition, return history, and supporting documents together. Open **Management → Assets & Inventory → Asset Register** in the integrated WebOS desktop.
 
 Sign in to save a register and reopen it from **Open** inside Asset Register. **Download** generates an editable `.assetregister` backup with the original attachments. Use **Import** to open that backup as a draft, or open an existing `.assetregister` project from **My files**. Anon can save and reopen temporary Files for the life of the guest session.
 
