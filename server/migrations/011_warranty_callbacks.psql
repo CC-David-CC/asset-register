@@ -23,7 +23,7 @@ CREATE TABLE webos_assets.warranty_callback (
     installation uuid NOT NULL REFERENCES webos_assets.warranty_installation,
     worker text NOT NULL REFERENCES webos_identity.subject,
     scheduled date NOT NULL,
-    estimate bigint NOT NULL CHECK(estimate>0 AND estimate<=9007199254740991),
+    estimate bigint NOT NULL CHECK(estimate>=0 AND estimate<=9007199254740991),
     complaint text NOT NULL
 );
 CREATE TABLE webos_assets.warranty_diagnosis (
@@ -178,7 +178,7 @@ BEGIN
     END IF;
     SELECT x INTO current_visit FROM jsonb_array_elements(webos_assets.warranty_callback_choices(installation_id)) x
         WHERE x->>'id'=assignment::text;
-    IF NOT FOUND OR quote_amount IS NULL OR quote_amount<=0 OR quote_amount>9007199254740991
+    IF NOT FOUND OR quote_amount IS NULL OR quote_amount<0 OR quote_amount>9007199254740991
         OR issue IS NULL OR length(btrim(issue)) NOT BETWEEN 1 AND 2000 THEN
         RAISE EXCEPTION 'Choose a current callback visit, its estimate and the repeat fault' USING ERRCODE='WF409'; END IF;
     PERFORM webos_invoice.minor_units(to_jsonb(quote_amount/100.0),i.currency);
@@ -346,7 +346,9 @@ BEGIN
         JOIN webos_assets.warranty_installation i ON i.id=c.installation JOIN webos_assets.warranty_supplier s ON s.callback=c.id
         WHERE c.id=case_id;
     IF NOT FOUND OR nonce IS NULL OR customer_amount IS NULL OR customer_amount NOT BETWEEN 0 AND estimate-covered
-        OR classification IS DISTINCT FROM (CASE WHEN covered=estimate THEN 'full' WHEN covered>0 THEN 'partial' ELSE 'declined' END)
+        OR coalesce(classification,'') NOT IN ('full','partial','declined')
+        OR estimate>0 AND classification IS DISTINCT FROM
+            (CASE WHEN covered=estimate THEN 'full' WHEN covered>0 THEN 'partial' ELSE 'declined' END)
         OR decision_note IS NULL OR length(btrim(decision_note)) NOT BETWEEN 1 AND 2000 THEN
         RAISE EXCEPTION 'Review the supplier’s signed coverage and approve a customer charge within the uncovered amount' USING ERRCODE='WF409'; END IF;
     PERFORM webos_invoice.minor_units(to_jsonb(customer_amount/100.0),denomination);

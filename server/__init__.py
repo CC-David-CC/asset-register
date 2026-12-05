@@ -200,7 +200,7 @@ def warranty_request(store, principal, request):
     elif op in ('warranty-callback-choices','warranty-open-case'):
         args = (identifier(request['installation']),)
         if op == 'warranty-open-case':
-            args += (identifier(request['visit']),integer(request['estimate'],1,9007199254740991),field_text(request['issue'],2000))
+            args += (identifier(request['visit']),integer(request['estimate'],0,9007199254740991),field_text(request['issue'],2000))
     elif op == 'warranty-diagnose':
         args += (identifier(request['requestId']),accepted_revision(request['revision']),
                  field_text(request['fault'],2000),field_text(request['repair'],4000))
