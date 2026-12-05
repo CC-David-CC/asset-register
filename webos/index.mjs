@@ -7,7 +7,7 @@ export function mount(host) {
   const session=host.session();
   const view=mountBinaryStudio(host, {
     name:manifest.name,extension:manifest.extension,openExtensions:[manifest.extension],
-    browserSession:true,scopedStorage:true,projectStore,
+    browserSession:true,scopedStorage:true,projectStore,showProjectReference:true,
   });
   if (session.public.kind!=='registered') return view;
   const controller=new AbortController();
