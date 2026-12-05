@@ -24,6 +24,8 @@ Chromium 157.0.8103.38 ran the English editor from app commit `4dd5eea6fd9534d24
 
 The standalone equipment workflow includes repair, completed repair, loss, recovery, and retirement. These events record the time, condition, and a required reason. A loss during an assignment records the prior holder. Retired equipment keeps its attachment and history, and can still have its identifying details corrected. Use the equipment status filter for overdue loans, unavailable assets, or individual states. An item becomes overdue the day after its return date while the assignment remains open.
 
+The current equipment view and CSV include condition. For a lost item, they show the last holder and the person assigned to follow up. **Assign follow-up** records a handoff while the item stays lost. **Record recovery** records the recovered condition. **Record replacement** links available equipment from the same register and closes the original item as replaced. The original item keeps its custody history and a link to the replacement.
+
 ## Regional work and phone replay
 
 1. Add Tokyo with `Asia/Tokyo` and Los Angeles with `America/Los_Angeles`. Register equipment at each site. Assign both items with a return due date and compare their site and overdue filters.

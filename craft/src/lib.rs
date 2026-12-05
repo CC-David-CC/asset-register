@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, NaiveDate};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use wasm_bindgen::prelude::*;
 
 fn text<'a>(item: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -39,6 +39,14 @@ fn current_site(history: &[Value]) -> &Value {
         .unwrap_or(&Value::Null)
 }
 
+fn operational_event(history: &[Value]) -> Option<&Value> {
+    history.iter().rev().find(|event| event["kind"] != "transfer")
+}
+
+fn available(kind: &str) -> bool {
+    matches!(kind, "register" | "return" | "repaired" | "recover")
+}
+
 fn next_event(
     previous: Option<&Value>,
     from: &Value,
@@ -49,17 +57,18 @@ fn next_event(
     let prior_kind = previous
         .and_then(|event| event["kind"].as_str())
         .unwrap_or("");
-    let available = matches!(prior_kind, "register" | "return" | "repaired" | "recover");
+    let is_available = available(prior_kind);
     let assigned = prior_kind == "assign";
     let repairing = prior_kind == "repair";
+    let missing = matches!(prior_kind, "loss" | "follow-up");
     let permitted = match kind {
         "register" => previous.is_none(),
-        "assign" | "repair" | "transfer" => available,
+        "assign" | "repair" | "transfer" => is_available,
         "return" => assigned,
         "repaired" => repairing,
-        "retire" => available || repairing,
-        "loss" => available || assigned || repairing,
-        "recover" => prior_kind == "loss",
+        "retire" => is_available || repairing,
+        "loss" => is_available || assigned || repairing,
+        "follow-up" | "recover" | "replace" => missing,
         _ => false,
     };
     if !permitted {
@@ -68,6 +77,9 @@ fn next_event(
     let condition = text(fields, "condition")?;
     if !["Good", "Fair", "Damaged"].contains(&condition) {
         return Err("Choose an equipment condition.".into());
+    }
+    if matches!(kind, "follow-up" | "replace") && previous.is_some_and(|e| e["condition"] != condition) {
+        return Err("Keep the missing item's last known condition.".into());
     }
     let due = fields["due"].as_str().unwrap_or("");
     if !due.is_empty() && (due.len() != 10 || NaiveDate::parse_from_str(due, "%Y-%m-%d").is_err()) {
@@ -84,7 +96,7 @@ fn next_event(
     let note = text(fields, "note")?.trim();
     if matches!(
         kind,
-        "repair" | "repaired" | "retire" | "loss" | "recover" | "transfer"
+        "repair" | "repaired" | "retire" | "loss" | "follow-up" | "recover" | "replace" | "transfer"
     ) && note.is_empty()
     {
         return Err("Enter a reason for this event.".into());
@@ -106,6 +118,18 @@ fn next_event(
     }
     if !recorded_site.is_null() {
         event["site"] = recorded_site;
+    }
+    if kind == "follow-up" || kind == "loss" && fields.get("followUp").is_some() {
+        let follow_up = fields["followUp"].as_str().unwrap_or("").trim();
+        if follow_up.is_empty() || follow_up.chars().count() > 120 {
+            return Err("Enter the name of the person responsible for follow-up.".into());
+        }
+        event["followUp"] = json!(follow_up);
+    }
+    if kind == "replace" {
+        let replacement = fields["replacementId"].as_str().filter(|id| !id.is_empty())
+            .ok_or("Choose the registered replacement equipment.")?;
+        event["replacementId"] = json!(replacement);
     }
     Ok(event)
 }
@@ -139,6 +163,7 @@ fn validate(assets: &[Value]) -> Result<(), String> {
             if ["person", "due", "site", "from_site", "location"]
                 .iter()
                 .any(|key| expected[*key] != e[*key])
+                || ["followUp", "replacementId"].iter().any(|key| expected.get(key) != e.get(key))
             {
                 return Err(invalid.into());
             }
@@ -166,6 +191,38 @@ fn validate(assets: &[Value]) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_replacements(assets: &[Value]) -> Result<(), String> {
+    let ids: HashSet<_> = assets.iter().filter_map(|a| a["id"].as_str()).collect();
+    let mut links = HashMap::new();
+    let mut targets = HashSet::new();
+    for a in assets {
+        let last = operational_event(a["history"].as_array().unwrap()).unwrap();
+        if let Some(replacement) = last["replacementId"].as_str() {
+            let id = text(a, "id")?;
+            if !ids.contains(replacement) || !targets.insert(replacement) {
+                return Err("A replacement must identify distinct equipment in this register.".into());
+            }
+            links.insert(id, replacement);
+        }
+    }
+    let mut checked = HashSet::new();
+    for &start in links.keys() {
+        let mut visited = HashSet::new();
+        let mut item = start;
+        while let Some(&next) = links.get(item) {
+            if checked.contains(item) {
+                break;
+            }
+            if !visited.insert(item) {
+                return Err("Equipment replacements cannot form a cycle.".into());
+            }
+            item = next;
+        }
+        checked.extend(visited);
+    }
+    Ok(())
+}
+
 #[wasm_bindgen]
 pub struct Register {
     assets: Vec<Value>,
@@ -178,6 +235,7 @@ impl Register {
         let assets: Vec<Value> =
             serde_json::from_str(encoded).map_err(|_| "Invalid Asset Register project.")?;
         validate(&assets)?;
+        validate_replacements(&assets)?;
         Ok(Register { assets })
     }
 
@@ -186,7 +244,7 @@ impl Register {
     }
 
     pub fn apply(&mut self, id: &str, kind: &str, encoded: &str, at: &str) -> Result<(), String> {
-        let fields: Value =
+        let mut fields: Value =
             serde_json::from_str(encoded).map_err(|_| "Invalid equipment fields.")?;
         let index = self.assets.iter().position(|a| a["id"] == id);
         let mut item = match (kind, index) {
@@ -221,10 +279,22 @@ impl Register {
                 .push(fields);
         } else if kind != "edit" {
             let history = item["history"].as_array_mut().ok_or("Invalid history.")?;
-            let previous = history
-                .iter()
-                .rev()
-                .find(|event| event["kind"] != "transfer");
+            let previous = operational_event(history);
+            if kind == "loss" && fields.get("followUp").is_none() {
+                fields["followUp"] = previous.filter(|event| event["kind"] == "assign")
+                    .map(|event| event["person"].clone()).unwrap_or(Value::Null);
+            }
+            if kind == "replace" {
+                let target = &fields["replacementId"];
+                let usable = self.assets.iter().any(|asset|
+                    asset["id"] == *target && asset["id"] != id && operational_event(asset["history"].as_array().unwrap())
+                        .and_then(|event| event["kind"].as_str()).is_some_and(available));
+                let already_used = self.assets.iter().any(|asset|
+                    asset["history"].as_array().unwrap().iter().any(|event| event["replacementId"] == *target));
+                if !usable || already_used {
+                    return Err("Choose available equipment that has not already replaced another item.".into());
+                }
+            }
             let next = next_event(previous, current_site(history), kind, &fields, at)?;
             history.push(next);
             if kind == "transfer" {

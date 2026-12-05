@@ -40,3 +40,33 @@ it('reports the same due date against each loan’s site calendar', () => {
   expect(equipmentCsv([tokyo])).toContain('Asia/Tokyo,2026-11-01,Assigned,Holder,2026-10-31,Yes');
   expect(equipmentCsv([tokyo])).not.toContain('West');
 });
+
+it('keeps the loss owner visible through a handoff and closes the case against a separate replacement', () => {
+  const register = new Register('[]');
+  const at = '2026-11-01T12:00:00.000Z';
+  const fields = {location:'Desk',condition:'Good',note:''};
+  const apply = (id,action,data) => register.apply(id,action,JSON.stringify({...fields,...data}),at);
+  const row = () => equipmentRow(JSON.parse(register.snapshot())[0],new Date(at));
+  try {
+    apply('radio','register',{name:'Radio',serial:'R-1'});
+    apply('spare','register',{name:'Spare radio',serial:'R-2'});
+    apply('key','register',{name:'Key',serial:'K-1'});
+    apply('radio','assign',{person:'Outgoing borrower',note:'Issued at shift start'});
+    apply('radio','loss',{followUp:'Outgoing custodian',condition:'Fair',note:'Missing at relief'});
+    expect(row()).toMatchObject({state:'Lost',condition:'Fair',holder:'',lastHolder:'Outgoing borrower',
+      followUp:'Outgoing custodian'});
+    expect(() => apply('radio','follow-up',{followUp:'Incoming custodian',note:'Shift changed'})).toThrow();
+    apply('radio','follow-up',{followUp:'Incoming custodian',condition:'Fair',note:'Shift changed'});
+    expect(equipmentCsv([row()])).toContain('Fair,Outgoing borrower,Incoming custodian');
+    expect(() => apply('radio','replace',{condition:'Fair',replacementId:'radio',note:'Source is missing'})).toThrow();
+    apply('radio','replace',{condition:'Fair',replacementId:'spare',note:'Issued spare'});
+    expect(row()).toMatchObject({state:'Replaced',condition:'Fair',followUp:'',replacementId:'spare'});
+    apply('key','loss',{followUp:'Incoming custodian',note:'Key missing'});
+    expect(() => apply('key','replace',{replacementId:'spare',note:'Spare is already in use'})).toThrow();
+    apply('key','recover',{condition:'Damaged',note:'Recovered at the gate'});
+    const copy=new Register(register.snapshot());
+    try { expect(copy.snapshot()).toBe(register.snapshot()); } finally { copy.free(); }
+  } finally {
+    register.free();
+  }
+});

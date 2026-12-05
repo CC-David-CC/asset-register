@@ -2,7 +2,7 @@ import './register.css';
 import initialize, {Register} from './wasm/asset_register.js';
 import wasmUrl from './wasm/asset_register_bg.wasm?url';
 import {encodeBytes,decodeBytes} from './attachments.js';
-import { equipmentCsv, equipmentRow, eventDate, siteOf, timeZone } from './report.js';
+import { equipmentCsv, equipmentRow, eventDate, lastOperationalEvent, siteOf, statusOf, timeZone } from './report.js';
 const conditions = ['Good', 'Fair', 'Damaged'];
 
 const runtime = initialize({module_or_path: wasmUrl});
@@ -28,7 +28,8 @@ function field(label,name,value='',options=null,type='text'){
   control.value=value;row.append(control);return row;
 }
 const labels = { register:'Registered', assign:'Assigned', return:'Returned', repair:'Sent for repair',
-  repaired:'Repair completed', retire:'Retired', loss:'Reported lost', recover:'Recovered', transfer:'Transferred' };
+  repaired:'Repair completed', retire:'Retired', loss:'Reported lost', recover:'Recovered', transfer:'Transferred',
+  'follow-up':'Follow-up reassigned', replace:'Replaced' };
 const eventActions = {
   register: ['Register equipment', 'Register'],
   edit: ['Edit equipment', 'Apply changes'],
@@ -38,12 +39,14 @@ const eventActions = {
   repaired: ['Record completed repair', 'Complete repair'],
   retire: ['Retire equipment', 'Confirm retirement'],
   loss: ['Report loss', 'Confirm loss'],
+  'follow-up':['Assign follow-up', 'Save follow-up'],
   recover: ['Record recovery', 'Confirm recovery'],
+  replace: ['Record replacement', 'Confirm replacement'],
   transfer: ['Transfer equipment', 'Confirm transfer'],
 };
 const availableActions = {
   Available:['assign','repair','retire','loss'], Assigned:['return','loss'],
-  'In repair':['repaired','retire','loss'], Lost:['recover'], Retired:[],
+  'In repair':['repaired','retire','loss'], Lost:['follow-up','recover','replace'], Retired:[], Replaced:[],
 };
 const pageSize = 50;
 
@@ -100,7 +103,7 @@ window.mountJsonProject({app:'asset-register',version:1,async prepare(doc,sessio
     header.append(brand,node('span',session.displayName));
     const layout=node('div',null,{class:'layout'}),list=node('aside',null),detail=node('section',null);
     const choose=id=>{if(pending && !confirm('Discard the unfinished form?'))return;pending=false;selected=id;render();};
-    const status=field('Availability','status-filter',statusFilter,['All equipment','Available','Assigned','Overdue','Unavailable','In repair','Lost','Retired']);
+    const status=field('Availability','status-filter',statusFilter,['All equipment','Available','Assigned','Overdue','Unavailable','In repair','Lost','Retired','Replaced']);
     const site=field('Site','site-filter',siteFilter,[{label:'All sites',value:''},{label:'No site',value:'@none'},
       ...sites.map(entry=>({label:entry.name,value:entry.id}))]);
     const query=field('Search equipment','equipment-search',search,null,'search');
@@ -125,7 +128,8 @@ window.mountJsonProject({app:'asset-register',version:1,async prepare(doc,sessio
       const term=search.trim().toLowerCase();
       current=rows.filter(row=>{
         if(siteFilter && (row.site?.id || '@none')!==siteFilter) return false;
-        if(term && ![row.asset.name,row.asset.serial,row.asset.location,row.site?.name,row.holder].some(value=>value?.toLowerCase().includes(term))) return false;
+        if(term && ![row.asset.name,row.asset.serial,row.asset.location,row.site?.name,row.holder,row.lastHolder,row.followUp]
+          .some(value=>value?.toLowerCase().includes(term))) return false;
         if(statusFilter==='All equipment') return true;
         if(statusFilter==='Overdue') return row.late;
         if(statusFilter==='Unavailable') return row.state!=='Available';
@@ -147,7 +151,8 @@ window.mountJsonProject({app:'asset-register',version:1,async prepare(doc,sessio
         const asset=row.asset;
         const entry=button(asset.name,()=>choose(asset.id));
         entry.className='asset';entry.setAttribute('aria-current',String(asset.id===selected));
-        entry.append(node('small',[asset.serial,row.site?.name,asset.location,row.late?'Overdue':row.state].filter(Boolean).join(' · ')));
+        entry.append(node('small',[asset.serial,row.site?.name,asset.location,row.late?'Overdue':row.state,
+          row.condition,row.holder || (row.followUp && 'Follow-up: '+row.followUp)].filter(Boolean).join(' · ')));
         items.append(entry);
       }
     }
@@ -156,7 +161,16 @@ window.mountJsonProject({app:'asset-register',version:1,async prepare(doc,sessio
     else {
       const row=equipmentRow(item,now),state=row.state;
       detail.append(node('h2',item.name),node('p',[item.serial,row.site?.name,item.location].filter(Boolean).join(' · ')),
-        node('strong',state==='Assigned'?'Assigned to '+row.holder:state));
+        node('strong',state==='Assigned'?'Assigned to '+row.holder:state),
+        node('p',`${state==='Lost' || state==='Replaced'?'Last known condition':'Condition'}: ${row.condition}`));
+      if(state==='Lost'){
+        if(row.lastHolder) detail.append(node('p','Last holder: '+row.lastHolder));
+        detail.append(node('p',row.followUp?'Follow-up assigned to '+row.followUp:'Follow-up needs an assignee.'));
+      }
+      if(row.replacementId){
+        const replacement=assets.find(asset=>asset.id===row.replacementId);
+        detail.append(button('Open replacement '+replacement.name,()=>choose(replacement.id)));
+      }
       if(row.due) detail.append(node('p',`${row.late?'Overdue · ':''}Due ${row.due} · ${row.zone}`,row.late?{class:'overdue'}:{}));
       const actions=node('div',null,{class:'actions'});
       for (const [index, action] of availableActions[state].entries()) actions.append(button(eventActions[action][0],()=>form(action),index===0));
@@ -170,6 +184,11 @@ window.mountJsonProject({app:'asset-register',version:1,async prepare(doc,sessio
           node('small',eventDate(event)+' · '+event.condition+(event.due?' · Due '+event.due:'')));
         if(event.kind==='transfer') line.append(node('p',`${event.from_site?.name || 'No site'} → ${event.site.name}${event.location?' · '+event.location:''}`));
         else if(event.site) line.append(node('p',event.site.name));
+        if(event.followUp) line.append(node('p','Follow-up assigned to '+event.followUp));
+        if(event.replacementId){
+          const replacement=assets.find(asset=>asset.id===event.replacementId);
+          line.append(node('p',`Replacement: ${replacement.name}${replacement.serial?' · '+replacement.serial:''}`));
+        }
         if(event.note)line.append(node('p',event.note));history.append(line);
       }
       detail.append(history,node('h3','Attachments'));
@@ -211,8 +230,26 @@ window.mountJsonProject({app:'asset-register',version:1,async prepare(doc,sessio
     }
     if(kind==='transfer')box.append(field('Destination location detail','location'));
     if(kind==='assign')box.append(field('Assign to','person'),field('Return due','due','',null,'date'));
-    const reasonRequired = ['repair','repaired','retire','loss','recover','transfer'].includes(kind);
-    if(!edit)box.append(field('Condition','condition',item?.history.at(-1)?.condition??'Good',conditions),field(reasonRequired?'Reason':'Note','note'));
+    if(kind==='loss' || kind==='follow-up'){
+      const row=equipmentRow(item,new Date());
+      const assignee=field('Assign follow-up to','followUp',row.holder || row.followUp);
+      const input=assignee.querySelector('input');
+      input.required=true;input.maxLength=120;
+      box.append(assignee);
+    }
+    if(kind==='replace'){
+      const used=new Set(assets.map(asset=>lastOperationalEvent(asset).replacementId).filter(Boolean));
+      const choices=assets.filter(asset=>asset.id!==item.id && statusOf(asset)==='Available' && !used.has(asset.id))
+        .map(asset=>({label:[asset.name,asset.serial].filter(Boolean).join(' · '),value:asset.id}));
+      box.append(field('Replacement equipment','replacementId','',[{label:'Choose available equipment',value:''},...choices]));
+      if(!choices.length) box.append(node('p','Register an available replacement in this register first.'));
+    }
+    const reasonRequired = ['repair','repaired','retire','loss','follow-up','recover','replace','transfer'].includes(kind);
+    const keepCondition = kind==='follow-up' || kind==='replace';
+    if(!edit){
+      if(!keepCondition) box.append(field('Condition','condition',item?.history.at(-1)?.condition??'Good',conditions));
+      box.append(field(reasonRequired?'Reason':'Note','note'));
+    }
     const error=node('p','',{role:'alert'}),actions=node('div',null,{class:'actions'});
     const save=node('button',eventActions[kind][1],{type:'submit',class:'primary'});
     actions.append(save,button('Cancel',()=>{pending=false;render();}));box.append(error,actions);
@@ -220,6 +257,7 @@ window.mountJsonProject({app:'asset-register',version:1,async prepare(doc,sessio
     box.onsubmit=e=>{
       e.preventDefault();
       const values=Object.fromEntries(new FormData(box));
+      if(keepCondition) values.condition=lastOperationalEvent(item).condition;
       try {
         const id = kind === 'register' ? crypto.randomUUID() : item.id;
         if(values['site-id']) values.site=bySite.get(values['site-id']);
