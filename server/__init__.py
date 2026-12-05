@@ -1,6 +1,8 @@
 """Asset Register commands over the existing authenticated Files connection."""
 import base64
+import json
 import re
+from datetime import date
 from uuid import UUID
 
 from webos_storage.policy import Denied, exact
@@ -17,6 +19,15 @@ PROJECT_FIELDS = {
     'project-list': ('after',),
     'project-open': ('project','expectedRevision'),
     'project-save': ('project','title','expectedRevision','data'),
+}
+SERVICE_FIELDS = {
+    'service-list': ('manager',),
+    'service-options': ('project','revision'),
+    'service-start': ('plan','business','project','revision','equipment','due'),
+    'service-open': ('plan',),
+    'service-visit-choices': ('plan',),
+    'service-assign': ('plan','visit','scope'),
+    'service-submit': ('plan','visit','requestId','revision','work','parts','deferred','resolved','nextDue'),
 }
 
 
@@ -68,6 +79,79 @@ def project_request(store, principal, request):
     return project_receipt(row)
 
 
+def field_text(value, limit):
+    if not isinstance(value, str) or len(value)>limit or not value.strip() or '\x00' in value:
+        raise Denied('Expected a service description')
+    return value.strip()
+
+
+def calendar_day(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}',value):
+        raise Denied('Choose a calendar day')
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise Denied('Choose a calendar day') from None
+
+
+def accepted_revision(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9a-f-]{36}\.[1-9][0-9]{0,18}',value):
+        raise Denied('Expected an accepted revision')
+    identifier(value.split('.')[0])
+    return value
+
+
+def service_parts(items):
+    if not isinstance(items, list) or len(items)>50:
+        raise Denied('Expected the parts used on this visit')
+    output = []
+    for part in items:
+        if not isinstance(part, dict):
+            raise Denied('Expected a part, quantity and unit')
+        exact(part, ('name','quantity','unit'))
+        qty = part['quantity']
+        if type(qty) not in (int, float) or not 0<qty<=100000:
+            raise Denied('Enter a positive part quantity')
+        output.append({'name':field_text(part['name'],120),'quantity':qty,'unit':field_text(part['unit'],30)})
+    return json.dumps(output,ensure_ascii=False)
+
+
+def service_request(store, principal, request):
+    op = request['operation']
+    exact(request, ('resource','operation',*SERVICE_FIELDS[op]))
+    args = (identifier(request['plan']),) if 'plan' in request else ()
+    if op == 'service-list':
+        if type(request['manager']) is not bool:
+            raise Denied('Choose a service view')
+        args = (request['manager'],)
+    elif op in ('service-options','service-start'):
+        project = identifier(request['project'])
+        expected = accepted_revision(request['revision'])
+        if not expected.startswith(project+'.'):
+            raise Denied('Choose the accepted register revision')
+        if op == 'service-options':
+            args = (project,expected)
+        else:
+            equipment = request['equipment']
+            if not isinstance(equipment,str) or not equipment.strip() or '\x00' in equipment:
+                raise Denied('Choose equipment from the register')
+            args += (identifier(request['business']),project,expected,equipment,calendar_day(request['due']))
+    elif op == 'service-assign':
+        args += (identifier(request['visit']),field_text(request['scope'],200))
+    elif op == 'service-submit':
+        deferred, resolved = request['deferred'], request['resolved']
+        if not isinstance(deferred,list) or len(deferred)>30 or not isinstance(resolved,list) or len(resolved)>50:
+            raise Denied('Expected carried and resolved defects')
+        args += (identifier(request['visit']),identifier(request['requestId']),accepted_revision(request['revision']),
+                 field_text(request['work'],4000),service_parts(request['parts']),[field_text(item,400) for item in deferred],
+                 [UUID(identifier(item)) for item in resolved],calendar_day(request['nextDue']))
+    function = op.replace('-', '_')
+    parameters = ','.join(['%s']*len(args))
+    access = store.tree if op in ('service-list','service-options','service-open','service-visit-choices') else store.mutation
+    with access(principal) as db:
+        return db.execute(f'SELECT webos_assets.{function}({parameters})',args).fetchone()[0]
+
+
 def dispatch(store, principal, request):
     if request.get('resource') != 'asset-register':
         raise Denied('Expected a Asset Register command')
@@ -76,6 +160,8 @@ def dispatch(store, principal, request):
         raise Denied('Expected an Asset Register command')
     if op in PROJECT_FIELDS:
         return project_request(store, principal, request)
+    if op in SERVICE_FIELDS:
+        return service_request(store, principal, request)
     if op in TEAM_FIELDS or op in TEAM_CATALOG_FIELDS:
         return dispatch_project(store, principal, request, app='asset-register', catalog_projects=True)
     raise Denied('Unknown Asset Register command')

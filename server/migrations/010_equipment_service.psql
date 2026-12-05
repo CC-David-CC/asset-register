@@ -1,0 +1,308 @@
+BEGIN;
+
+CREATE TABLE webos_assets.service_plan (
+    id uuid PRIMARY KEY,
+    manager text NOT NULL REFERENCES webos_identity.subject,
+    business uuid NOT NULL REFERENCES webos_teams.business,
+    item uuid NOT NULL,
+    equipment text NOT NULL,
+    registration text NOT NULL,
+    original bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    initial_due date NOT NULL,
+    next_due date NOT NULL,
+    current_visit uuid,
+    UNIQUE(manager,item,equipment)
+);
+CREATE TABLE webos_assets.service_visit (
+    assignment uuid PRIMARY KEY,
+    plan uuid NOT NULL REFERENCES webos_assets.service_plan,
+    worker text NOT NULL REFERENCES webos_identity.subject,
+    scheduled date NOT NULL,
+    due date NOT NULL,
+    scope text NOT NULL,
+    request_id uuid UNIQUE,
+    request_digest bytea,
+    asset_revision bigint REFERENCES webos_exchange.file_revision,
+    field_revision bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    performed text,
+    next_due date,
+    signed_at timestamptz,
+    UNIQUE(plan,assignment)
+);
+ALTER TABLE webos_assets.service_plan ADD FOREIGN KEY(id,current_visit) REFERENCES webos_assets.service_visit(plan,assignment);
+CREATE TABLE webos_assets.service_part (
+    assignment uuid REFERENCES webos_assets.service_visit,
+    position integer CHECK(position>0),
+    part text NOT NULL,
+    quantity numeric NOT NULL CHECK(quantity>0 AND quantity<=100000),
+    unit text NOT NULL,
+    PRIMARY KEY(assignment,position)
+);
+CREATE TABLE webos_assets.service_defect (
+    id uuid DEFAULT gen_random_uuid() PRIMARY KEY,
+    plan uuid NOT NULL REFERENCES webos_assets.service_plan,
+    discovered uuid NOT NULL,
+    resolved uuid,
+    description text NOT NULL,
+    FOREIGN KEY(plan,discovered) REFERENCES webos_assets.service_visit(plan,assignment),
+    FOREIGN KEY(plan,resolved) REFERENCES webos_assets.service_visit(plan,assignment)
+);
+ALTER TABLE webos_assets.service_plan ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_assets.service_visit ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_assets.service_part ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_assets.service_defect ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_assets.service_equipment(owner_id text,item_id uuid,edition bigint)
+RETURNS TABLE(equipment text,name text,serial text,location text,site text,zone text,registration text,state text)
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT a.id,a.name,a.serial,a.location,s.name,coalesce(s.zone,'UTC'),born.stamp,last.kind
+    FROM webos_assets.snapshot snapshot
+    JOIN webos_assets.equipment a USING(snapshot)
+    JOIN webos_assets.event born ON (born.snapshot,born.asset,born.pos)=(snapshot.snapshot,a.id,1)
+    JOIN LATERAL (SELECT e.kind FROM webos_assets.event e
+        WHERE (e.snapshot,e.asset)=(snapshot.snapshot,a.id) AND e.kind<>'transfer' ORDER BY e.pos DESC LIMIT 1) last ON true
+    LEFT JOIN LATERAL (SELECT p.site FROM webos_assets.placement p
+        WHERE (p.snapshot,p.asset)=(snapshot.snapshot,a.id) ORDER BY p.pos DESC LIMIT 1) position ON true
+    LEFT JOIN webos_assets.site s ON (s.snapshot,s.id)=(snapshot.snapshot,position.site)
+    WHERE (snapshot.subject,snapshot.item,snapshot.ordinal)=(owner_id,item_id,edition)
+$$;
+
+CREATE FUNCTION webos_assets.service_options(item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('read'); origin bigint; edition bigint;
+BEGIN
+    origin:=webos_exchange.catalog_reference('asset-register/1-json-1',who,item_id,expected);
+    SELECT f.ordinal INTO STRICT edition FROM webos_exchange.file_revision f WHERE f.revision=origin;
+    RETURN jsonb_build_object(
+        'teams',coalesce((SELECT jsonb_agg(jsonb_build_object('id',b.id,'name',b.name))
+            FROM webos_teams.my_businesses() b WHERE b.role='manager'),'[]'),
+        'equipment',coalesce((SELECT jsonb_agg(jsonb_build_object('id',a.equipment,'name',a.name,
+            'serial',a.serial,'location',a.location,'site',a.site) ORDER BY a.name,a.serial,a.equipment)
+            FROM webos_assets.service_equipment(who,item_id,edition) a
+            WHERE a.state NOT IN ('retire','loss','follow-up','replace')
+                AND NOT EXISTS(SELECT FROM webos_assets.service_plan p WHERE (p.manager,p.item,p.equipment)=(who,item_id,a.equipment))),'[]'));
+END $$;
+
+CREATE FUNCTION webos_assets.service_start(plan_id uuid,team uuid,item_id uuid,expected text,equipment_id text,first_due date)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; p webos_assets.service_plan; identity record; origin bigint; edition bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.manager(team);
+    SELECT * INTO p FROM webos_assets.service_plan WHERE id=plan_id;
+    IF FOUND THEN
+        IF (p.manager,p.business,p.item,p.equipment,p.initial_due) IS DISTINCT FROM (who,team,item_id,equipment_id,first_due) THEN
+            RAISE EXCEPTION 'Service schedule details differ' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('id',plan_id);
+    END IF;
+    IF first_due IS NULL OR first_due NOT BETWEEN date '1000-01-01' AND date '9999-12-31' THEN
+        RAISE EXCEPTION 'Choose the first equipment service due date' USING ERRCODE='22023'; END IF;
+    origin:=webos_exchange.catalog_reference('asset-register/1-json-1',who,item_id,expected);
+    SELECT f.ordinal INTO STRICT edition FROM webos_exchange.file_revision f WHERE f.revision=origin;
+    SELECT a.* INTO identity FROM webos_assets.service_equipment(who,item_id,edition) a
+        WHERE a.equipment=equipment_id AND a.state NOT IN ('retire','loss','follow-up','replace');
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose specific equipment from the accepted register' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_assets.service_plan(id,manager,business,item,equipment,registration,original,initial_due,next_due)
+        VALUES(plan_id,who,team,item_id,equipment_id,identity.registration,origin,first_due,first_due);
+    RETURN jsonb_build_object('id',plan_id);
+END $$;
+
+-- A replacement worker receives this equipment's accepted history through
+-- their current visit. Earlier appointments do not disclose later work.
+CREATE FUNCTION webos_assets.service_role(plan_id uuid,who text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE p webos_assets.service_plan;
+BEGIN
+    SELECT * INTO p FROM webos_assets.service_plan WHERE id=plan_id;
+    IF FOUND THEN
+        IF p.manager=who AND EXISTS(SELECT FROM webos_teams.member m
+            WHERE (m.business,m.subject,m.role)=(p.business,who,'manager')) THEN RETURN 'custodian'; END IF;
+        IF webos_teams.available_to(p.manager) AND webos_files.app_available_to('asset-register',p.manager)
+            AND EXISTS(SELECT FROM webos_assets.service_visit v
+            WHERE (v.plan,v.assignment,v.worker)=(plan_id,p.current_visit,who))
+            AND EXISTS(SELECT FROM jsonb_array_elements(webos_field_service.my_visits()) a
+              WHERE a->>'assignment'=p.current_visit::text) THEN RETURN 'technician'; END IF;
+    END IF;
+    RAISE EXCEPTION 'Current service technician or custodian required' USING ERRCODE='42501';
+END $$;
+
+CREATE FUNCTION webos_assets.service_list(manager_view boolean) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_teams.actor('read'); visible jsonb:='[]';
+BEGIN
+    IF NOT manager_view THEN visible:=webos_field_service.my_visits(); END IF;
+    RETURN jsonb_build_object(
+        'canManage',manager_view AND EXISTS(SELECT FROM webos_teams.my_businesses() WHERE role='manager'),
+        'schedules',coalesce((SELECT jsonb_agg(jsonb_build_object('id',p.id,'name',coalesce(latest.detail->>'name',a.name),
+           'serial',coalesce(latest.detail->>'serial',a.serial),'location',coalesce(latest.detail->>'location',a.location),
+           'site',coalesce(latest.detail->>'site',a.site),'nextDue',p.next_due,
+           'overdue',p.next_due<(clock_timestamp() AT TIME ZONE coalesce(latest.detail->>'zone',a.zone))::date,
+           'assignment',p.current_visit) ORDER BY p.next_due,a.name,a.serial,p.id)
+           FROM webos_assets.service_plan p JOIN webos_exchange.file_revision origin ON origin.revision=p.original
+           JOIN LATERAL webos_assets.service_equipment(origin.owner_subject,origin.item,origin.ordinal) a ON a.equipment=p.equipment
+           LEFT JOIN LATERAL webos_assets.service_current(p) latest ON true
+           WHERE CASE WHEN manager_view THEN p.manager=who AND EXISTS(SELECT FROM webos_teams.member m
+                 WHERE (m.business,m.subject,m.role)=(p.business,who,'manager'))
+               ELSE webos_teams.available_to(p.manager) AND webos_files.app_available_to('asset-register',p.manager)
+                 AND EXISTS(SELECT FROM webos_assets.service_visit v JOIN jsonb_array_elements(visible) f
+                   ON f->>'assignment'=v.assignment::text WHERE (v.plan,v.assignment,v.worker)=(p.id,p.current_visit,who)) END),'[]'));
+END $$;
+
+CREATE FUNCTION webos_assets.service_current(p webos_assets.service_plan) RETURNS TABLE(ordinal bigint,detail jsonb)
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+BEGIN
+    RETURN QUERY SELECT f.ordinal,jsonb_build_object('name',a.name,'serial',a.serial,'location',a.location,'site',a.site,'zone',a.zone)
+    FROM webos_files.current_app_project f
+    JOIN LATERAL webos_assets.service_equipment(f.subject,f.id,f.ordinal) a ON (a.equipment,a.registration)=(p.equipment,p.registration)
+    WHERE (f.subject,f.id,f.codec)=(p.manager,p.item,'asset-register/1-json-1')
+      AND a.state NOT IN ('retire','loss','follow-up','replace');
+END $$;
+
+CREATE FUNCTION webos_assets.service_open(plan_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_teams.actor('read'); access text:=webos_assets.service_role(plan_id,who); p webos_assets.service_plan;
+    equipment_info jsonb; original_ref webos_exchange.file_revision; pending jsonb; active boolean:=false;
+BEGIN
+    SELECT * INTO STRICT p FROM webos_assets.service_plan WHERE id=plan_id;
+    SELECT * INTO STRICT original_ref FROM webos_exchange.file_revision f WHERE f.revision=p.original;
+    SELECT s.detail INTO equipment_info FROM webos_assets.service_current(p) s;
+    active:=FOUND;
+    IF NOT active THEN
+        SELECT jsonb_build_object('name',a.name,'serial',a.serial,'location',a.location,'site',a.site,'zone',a.zone)
+        INTO STRICT equipment_info
+        FROM webos_assets.service_equipment(original_ref.owner_subject,original_ref.item,original_ref.ordinal) a
+        WHERE a.equipment=p.equipment;
+    END IF;
+    IF access='technician' THEN
+        SELECT v INTO pending FROM jsonb_array_elements(webos_field_service.my_visits()) v WHERE v->>'assignment'=p.current_visit::text;
+    END IF;
+    RETURN jsonb_build_object('id',p.id,'role',access,'equipment',equipment_info,'active',active,'nextDue',p.next_due,
+        'overdue',p.next_due<(clock_timestamp() AT TIME ZONE (equipment_info->>'zone'))::date,
+        'current',(SELECT jsonb_build_object('id',v.assignment,'worker',a.username,'day',v.scheduled,'scope',v.scope,
+            'fieldRevision',CASE WHEN access='technician' AND v.field_revision IS NULL THEN pending->>'revision' END,
+            'signed',v.field_revision IS NOT NULL,'retired',s.revoked_at IS NOT NULL OR s.expires_at<=clock_timestamp())
+            FROM webos_assets.service_visit v JOIN webos_identity.account a ON a.subject=v.worker
+            JOIN webos_field_service.visit_assignment s ON s.id=v.assignment WHERE (v.plan,v.assignment)=(p.id,p.current_visit)),
+        'history',coalesce((SELECT jsonb_agg(jsonb_build_object('visit',v.assignment,'worker',a.username,'day',v.scheduled,
+            'due',v.due,'nextDue',v.next_due,'scope',v.scope,'performed',v.performed,
+            'parts',coalesce((SELECT jsonb_agg(jsonb_build_object('name',part.part,'quantity',part.quantity,'unit',part.unit)
+                ORDER BY part.position) FROM webos_assets.service_part part WHERE part.assignment=v.assignment),'[]'),
+            'assetRevision',b.item::text||'.'||b.ordinal,'fieldRevision',f.item::text||'.'||f.ordinal,'signedAt',v.signed_at)
+            ORDER BY v.signed_at,v.assignment) FROM webos_assets.service_visit v
+            JOIN webos_identity.account a ON a.subject=v.worker JOIN webos_exchange.file_revision b ON b.revision=v.asset_revision
+            JOIN webos_exchange.file_revision f ON f.revision=v.field_revision WHERE v.plan=p.id),'[]'),
+        'defects',coalesce((SELECT jsonb_agg(jsonb_build_object('id',d.id,'description',d.description,'discovered',d.discovered,
+            'resolved',d.resolved) ORDER BY v.signed_at,d.id)
+            FROM webos_assets.service_defect d JOIN webos_assets.service_visit v ON v.assignment=d.discovered WHERE d.plan=p.id),'[]'));
+END $$;
+
+CREATE FUNCTION webos_assets.service_visit_choices(plan_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_teams.actor('read'); p webos_assets.service_plan;
+BEGIN
+    SELECT * INTO STRICT p FROM webos_assets.service_plan WHERE id=plan_id;
+    IF webos_assets.service_role(plan_id,who)<>'custodian' THEN RAISE EXCEPTION 'Asset custodian required' USING ERRCODE='42501'; END IF;
+    RETURN coalesce((SELECT jsonb_agg(x) FROM webos_field_service.equipment_visit_candidates(p.business) x
+        WHERE NOT EXISTS(SELECT FROM webos_assets.service_visit v WHERE v.assignment=(x->>'id')::uuid)),'[]');
+END $$;
+
+CREATE FUNCTION webos_assets.service_assign(plan_id uuid,visit_id uuid,work_scope text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; p webos_assets.service_plan; prior webos_assets.service_visit; picked jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4857,hashtext(visit_id::text));
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.actor('replace');
+    IF webos_assets.service_role(plan_id,who)<>'custodian' THEN RAISE EXCEPTION 'Asset custodian required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO p FROM webos_assets.service_plan WHERE id=plan_id;
+    SELECT * INTO prior FROM webos_assets.service_visit v WHERE v.assignment=visit_id;
+    IF FOUND THEN
+        IF (prior.plan,prior.scope) IS DISTINCT FROM (plan_id,work_scope) THEN
+            RAISE EXCEPTION 'Visit is already linked to another service assignment' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('visit',visit_id);
+    END IF;
+    IF NOT EXISTS(SELECT FROM webos_assets.service_current(p)) THEN
+        RAISE EXCEPTION 'Current Asset Register equipment required' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_assets.service_visit v JOIN webos_field_service.visit_assignment f ON f.id=v.assignment
+        WHERE (v.plan,v.assignment)=(p.id,p.current_visit) AND v.field_revision IS NULL
+        AND f.revoked_at IS NULL AND f.expires_at>clock_timestamp()) THEN
+        RAISE EXCEPTION 'Finish or revoke the earlier Field Service assignment before reassigning this equipment' USING ERRCODE='WF409'; END IF;
+    SELECT x INTO picked FROM jsonb_array_elements(webos_assets.service_visit_choices(plan_id)) x WHERE x->>'id'=visit_id::text;
+    IF NOT FOUND OR work_scope IS NULL OR length(btrim(work_scope)) NOT BETWEEN 1 AND 200 THEN
+        RAISE EXCEPTION 'Choose a current Field Service visit and record the work to do' USING ERRCODE='WF409'; END IF;
+    INSERT INTO webos_assets.service_visit(assignment,plan,worker,scheduled,due,scope)
+        VALUES(visit_id,plan_id,picked->>'worker',(picked->>'date')::date,p.next_due,work_scope);
+    UPDATE webos_assets.service_plan SET current_visit=visit_id WHERE id=plan_id;
+    RETURN jsonb_build_object('visit',visit_id);
+END $$;
+
+CREATE FUNCTION webos_assets.service_receipt(visit_id uuid) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('plan',v.plan,'visit',v.assignment,'assetRevision',a.item::text||'.'||a.ordinal,
+        'fieldRevision',f.item::text||'.'||f.ordinal,'nextDue',v.next_due,'signedAt',v.signed_at)
+    FROM webos_assets.service_visit v JOIN webos_exchange.file_revision a ON a.revision=v.asset_revision
+    JOIN webos_exchange.file_revision f ON f.revision=v.field_revision WHERE v.assignment=visit_id
+$$;
+
+CREATE FUNCTION webos_assets.service_submit(plan_id uuid,visit_id uuid,nonce uuid,expected text,performed_work text,
+    used_parts jsonb,deferred text[],resolved_ids uuid[],next_date date) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; p webos_assets.service_plan; v webos_assets.service_visit; work_ref bigint; asset_ref bigint; revision_no bigint;
+    signed_field jsonb; signed_digest bytea:=sha256(convert_to(jsonb_build_array(expected,performed_work,used_parts,
+        deferred,resolved_ids,next_date)::text,'UTF8'));
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.actor('replace');
+    SELECT * INTO v FROM webos_assets.service_visit svc WHERE (svc.plan,svc.assignment,svc.worker)=(plan_id,visit_id,who);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Assigned service technician required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO STRICT p FROM webos_assets.service_plan WHERE id=plan_id;
+    IF v.field_revision IS NOT NULL THEN
+        IF (v.request_id,v.request_digest) IS DISTINCT FROM (nonce,signed_digest) THEN
+            RAISE EXCEPTION 'This equipment visit already has a signed result' USING ERRCODE='WF409'; END IF;
+        PERFORM webos_field_service.complete_visit(p.business,visit_id,nonce,expected);
+        RETURN webos_assets.service_receipt(visit_id);
+    END IF;
+    IF p.current_visit IS DISTINCT FROM visit_id OR webos_assets.service_role(plan_id,who)<>'technician' THEN
+        RAISE EXCEPTION 'Current service technician required' USING ERRCODE='42501'; END IF;
+    SELECT s.ordinal INTO revision_no FROM webos_assets.service_current(p) s;
+    IF NOT FOUND THEN RAISE EXCEPTION 'The equipment is no longer active in the register' USING ERRCODE='WF409'; END IF;
+    IF nonce IS NULL OR expected IS NULL OR performed_work IS NULL OR length(btrim(performed_work)) NOT BETWEEN 1 AND 4000
+        OR next_date IS NULL OR next_date<=v.scheduled OR next_date>date '9999-12-31'
+        OR jsonb_typeof(used_parts) IS DISTINCT FROM 'array' OR jsonb_array_length(used_parts)>50
+        OR deferred IS NULL OR cardinality(deferred)>30 OR resolved_ids IS NULL OR cardinality(resolved_ids)>50
+        OR EXISTS(SELECT FROM unnest(deferred) defect WHERE defect IS NULL OR length(btrim(defect)) NOT BETWEEN 1 AND 400)
+        OR EXISTS(SELECT FROM jsonb_array_elements(used_parts) x WHERE jsonb_typeof(x) IS DISTINCT FROM 'object'
+            OR coalesce(length(btrim(x->>'name')),0) NOT BETWEEN 1 AND 120 OR coalesce(length(btrim(x->>'unit')),0) NOT BETWEEN 1 AND 30
+            OR CASE WHEN jsonb_typeof(x->'quantity')='number' THEN (x->>'quantity')::numeric<=0
+                OR (x->>'quantity')::numeric>100000 ELSE true END) THEN
+        RAISE EXCEPTION 'Record completed work, parts and a next due date after the visit' USING ERRCODE='22023'; END IF;
+    IF (SELECT count(*) FROM webos_assets.service_defect d WHERE d.plan=plan_id AND d.resolved IS NULL AND d.id=ANY(resolved_ids))
+        IS DISTINCT FROM cardinality(resolved_ids)::bigint THEN
+        RAISE EXCEPTION 'The open defects changed. Review them before signing.' USING ERRCODE='WF409'; END IF;
+    signed_field:=webos_field_service.complete_visit(p.business,visit_id,nonce,expected);
+    SELECT s.accepted INTO STRICT work_ref FROM webos_field_service.visit_receipt s
+    JOIN webos_exchange.file_revision f ON f.revision=s.accepted
+    WHERE (s.assignment,s.request_id)=(visit_id,nonce) AND f.item::text||'.'||f.ordinal=signed_field->>'acceptedRevision';
+    asset_ref:=webos_exchange.reference(p.manager,p.item,revision_no);
+    UPDATE webos_assets.service_visit
+        SET request_id=nonce,request_digest=signed_digest,asset_revision=asset_ref,field_revision=work_ref,
+            performed=btrim(performed_work),next_due=next_date,signed_at=clock_timestamp() WHERE assignment=visit_id;
+    INSERT INTO webos_assets.service_part(assignment,position,part,quantity,unit)
+        SELECT visit_id,n,btrim(x->>'name'),(x->>'quantity')::numeric,btrim(x->>'unit')
+        FROM jsonb_array_elements(used_parts) WITH ORDINALITY AS row(x,n);
+    UPDATE webos_assets.service_defect SET resolved=visit_id WHERE plan=plan_id AND id=ANY(resolved_ids);
+    INSERT INTO webos_assets.service_defect(plan,discovered,description) SELECT plan_id,visit_id,btrim(note) FROM unnest(deferred) note;
+    UPDATE webos_assets.service_plan SET next_due=next_date WHERE id=plan_id;
+    RETURN webos_assets.service_receipt(visit_id);
+END $$;
+
+REVOKE ALL ON FUNCTION webos_assets.service_equipment(text,uuid,bigint),webos_assets.service_role(uuid,text),
+    webos_assets.service_current(webos_assets.service_plan),webos_assets.service_receipt(uuid),
+    webos_assets.service_options(uuid,text),webos_assets.service_start(uuid,uuid,uuid,text,text,date),webos_assets.service_list(boolean),
+    webos_assets.service_open(uuid),webos_assets.service_visit_choices(uuid),webos_assets.service_assign(uuid,uuid,text),
+    webos_assets.service_submit(uuid,uuid,uuid,text,text,jsonb,text[],uuid[],date) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_assets.service_options(uuid,text),webos_assets.service_start(uuid,uuid,uuid,text,text,date),
+    webos_assets.service_list(boolean),webos_assets.service_open(uuid),webos_assets.service_visit_choices(uuid),
+    webos_assets.service_assign(uuid,uuid,text),webos_assets.service_submit(uuid,uuid,uuid,text,text,jsonb,text[],uuid[],date)
+    TO :"files_role";
+COMMIT;
