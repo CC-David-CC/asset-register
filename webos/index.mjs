@@ -18,6 +18,8 @@ export function mount(host) {
     if (!context.valid() || controller.signal.aborted) return;
     const {installEquipmentService}=await import('./equipment-service.mjs');
     installEquipmentService(view,context,controller.signal,true);
+    const {installWarrantyCallbacks}=await import('./warranty-callbacks.mjs');
+    installWarrantyCallbacks(view,context,controller.signal,'assets');
     const {installTeamProjects}=await import('./team-projects.mjs');
     await installTeamProjects(view,context,controller.signal,manifest);
   }).catch(error=>{

@@ -1,0 +1,464 @@
+BEGIN;
+
+CREATE TABLE webos_assets.warranty_installation (
+    id uuid PRIMARY KEY,
+    manager text NOT NULL REFERENCES webos_identity.subject,
+    business uuid NOT NULL REFERENCES webos_teams.business,
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    register uuid NOT NULL,
+    equipment text NOT NULL,
+    registration text NOT NULL,
+    install_visit uuid NOT NULL,
+    field_revision bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    installed_on date NOT NULL,
+    expires date NOT NULL CHECK(expires>=installed_on),
+    terms text NOT NULL,
+    supplier text NOT NULL REFERENCES webos_identity.subject,
+    customer text NOT NULL REFERENCES webos_identity.subject,
+    currency text NOT NULL CHECK(currency ~ '^[A-Z]{3}$'),
+    UNIQUE(manager,register,equipment,install_visit), CHECK(supplier<>customer)
+);
+CREATE TABLE webos_assets.warranty_callback (
+    id uuid PRIMARY KEY,
+    installation uuid NOT NULL REFERENCES webos_assets.warranty_installation,
+    worker text NOT NULL REFERENCES webos_identity.subject,
+    scheduled date NOT NULL,
+    estimate bigint NOT NULL CHECK(estimate>0 AND estimate<=9007199254740991),
+    complaint text NOT NULL
+);
+CREATE TABLE webos_assets.warranty_diagnosis (
+    callback uuid PRIMARY KEY REFERENCES webos_assets.warranty_callback,
+    request_id uuid NOT NULL UNIQUE,
+    expected text NOT NULL,
+    field_revision bigint NOT NULL UNIQUE REFERENCES webos_exchange.file_revision,
+    fault text NOT NULL,
+    repair text NOT NULL
+);
+CREATE TABLE webos_assets.warranty_supplier (
+    callback uuid PRIMARY KEY REFERENCES webos_assets.warranty_diagnosis,
+    request_id uuid NOT NULL UNIQUE,
+    signer text NOT NULL REFERENCES webos_identity.subject,
+    covered bigint NOT NULL CHECK(covered>=0),
+    responsibility text NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_assets.warranty_decision (
+    callback uuid PRIMARY KEY REFERENCES webos_assets.warranty_supplier,
+    request_id uuid NOT NULL UNIQUE,
+    signer text NOT NULL REFERENCES webos_identity.subject,
+    coverage text NOT NULL CHECK(coverage IN ('full','partial','declined')),
+    customer_due bigint NOT NULL CHECK(customer_due>=0),
+    reason text NOT NULL,
+    reviewed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_assets.warranty_invoice (
+    callback uuid PRIMARY KEY REFERENCES webos_assets.warranty_decision,
+    manager text NOT NULL REFERENCES webos_identity.subject,
+    project uuid NOT NULL,
+    client text NOT NULL,
+    invoice text NOT NULL,
+    number text NOT NULL,
+    draft bigint NOT NULL UNIQUE REFERENCES webos_exchange.file_revision,
+    issued bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    voided bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    UNIQUE(manager,project,invoice)
+);
+CREATE INDEX warranty_invoice_owner ON webos_assets.warranty_invoice(manager,project);
+ALTER TABLE webos_assets.warranty_installation ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_assets.warranty_callback ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_assets.warranty_diagnosis ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_assets.warranty_supplier ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_assets.warranty_decision ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_assets.warranty_invoice ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_assets.warranty_parties(team uuid,relation text) RETURNS SETOF jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('id',a.subject,'name',a.username)
+    FROM webos_business.affiliation f JOIN webos_identity.account a ON a.subject=f.person AND NOT a.disabled
+    WHERE (f.business,f.relationship)=(team,relation) AND f.until_at IS NULL
+    ORDER BY a.username,a.subject
+$$;
+
+CREATE FUNCTION webos_assets.warranty_install_visits(team uuid) RETURNS TABLE(visit uuid,accepted bigint,record jsonb)
+LANGUAGE plpgsql SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_teams.manager(team);
+BEGIN
+    RETURN QUERY SELECT a.id,r.accepted,jsonb_build_object('id',a.id,'date',v.scheduled,'title',v.title,
+        'worker',u.username,'revision',f.item::text||'.'||f.ordinal)
+    FROM webos_field_service.visit_receipt r
+    JOIN webos_field_service.visit_assignment a ON (a.target,a.id)=(r.target,r.assignment)
+    JOIN webos_field_service.visit_target t ON t.id=r.target
+    JOIN webos_exchange.file_revision f ON f.revision=r.accepted AND (f.owner_subject,f.item)=(t.owner_subject,t.item)
+    JOIN webos_identity.account u ON u.subject=a.worker
+    CROSS JOIN LATERAL webos_field_service.saved_visits(webos_field_service.read_fields(f.owner_subject,f.item,f.ordinal)) v
+    WHERE (t.owner_subject,a.business)=(who,team)
+        AND (v.branch,v.job,v.visit)=(t.branch,t.job,t.visit) AND v.completed IS NOT NULL
+    ORDER BY v.scheduled DESC,v.title,a.id;
+END $$;
+
+CREATE FUNCTION webos_assets.warranty_install_options(team uuid,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.manager(team); edition bigint;
+BEGIN
+    PERFORM webos_files.require_app_project('asset-register/1-json-1','read');
+    SELECT f.ordinal INTO edition FROM webos_files.current_app_project f
+        WHERE (f.subject,f.id,f.codec)=(who,item_id,'asset-register/1-json-1');
+    IF NOT FOUND OR expected IS DISTINCT FROM item_id::text||'.'||edition THEN
+        RAISE EXCEPTION 'Open the current accepted Asset Register project' USING ERRCODE='WF409'; END IF;
+    RETURN jsonb_build_object(
+        'equipment',coalesce((SELECT jsonb_agg(jsonb_build_object('id',a.equipment,'name',a.name,'serial',a.serial,'location',a.location)
+            ORDER BY a.name,a.serial) FROM webos_assets.service_equipment(who,item_id,edition) a
+            WHERE a.state NOT IN ('retire','loss','follow-up','replace')),'[]'),
+        'visits',coalesce((SELECT jsonb_agg(v.record) FROM webos_assets.warranty_install_visits(team) v),'[]'),
+        'suppliers',coalesce((SELECT jsonb_agg(x) FROM webos_assets.warranty_parties(team,'supplier') x),'[]'),
+        'customers',coalesce((SELECT jsonb_agg(x) FROM webos_assets.warranty_parties(team,'customer') x),'[]'));
+END $$;
+
+CREATE FUNCTION webos_assets.warranty_install(record_id uuid,team uuid,item_id uuid,expected text,equip text,assignment uuid,
+    expiry date,warranty_terms text,supplier_id text,customer_id text,denomination text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; prev webos_assets.warranty_installation; asset_ref bigint; edition bigint; picked record; installed record;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.manager(team);
+    SELECT * INTO prev FROM webos_assets.warranty_installation WHERE id=record_id;
+    IF FOUND THEN
+        IF (prev.manager,prev.business,prev.equipment,prev.install_visit,prev.expires,prev.terms,prev.supplier,prev.customer,prev.currency)
+        IS DISTINCT FROM (who,team,equip,assignment,expiry,warranty_terms,supplier_id,customer_id,denomination)
+        OR NOT EXISTS(SELECT FROM webos_exchange.file_revision f
+            WHERE f.revision=prev.source AND f.item=item_id AND f.item::text||'.'||f.ordinal=expected) THEN
+            RAISE EXCEPTION 'Installation reference differs' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('id',record_id);
+    END IF;
+    asset_ref:=webos_exchange.catalog_reference('asset-register/1-json-1',who,item_id,expected);
+    SELECT f.ordinal INTO STRICT edition FROM webos_exchange.file_revision f WHERE f.revision=asset_ref;
+    SELECT a.* INTO picked FROM webos_assets.service_equipment(who,item_id,edition) a
+        WHERE a.equipment=equip AND a.state NOT IN ('retire','loss','follow-up','replace');
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose the registered equipment' USING ERRCODE='WF409'; END IF;
+    SELECT * INTO installed FROM webos_assets.warranty_install_visits(team) v WHERE v.visit=assignment;
+    IF NOT FOUND OR expiry IS NULL OR expiry<(installed.record->>'date')::date OR warranty_terms IS NULL
+        OR length(btrim(warranty_terms)) NOT BETWEEN 1 AND 2000 OR denomination IS NULL OR denomination !~ '^[A-Z]{3}$' THEN
+        RAISE EXCEPTION 'Choose the signed installation and enter its warranty terms and end date' USING ERRCODE='WF409'; END IF;
+    IF supplier_id=customer_id OR supplier_id=who OR customer_id=who
+        OR NOT EXISTS(SELECT FROM webos_assets.warranty_parties(team,'supplier') x WHERE x->>'id'=supplier_id)
+        OR NOT EXISTS(SELECT FROM webos_assets.warranty_parties(team,'customer') x WHERE x->>'id'=customer_id) THEN
+        RAISE EXCEPTION 'Choose the accepted supplier and customer accounts' USING ERRCODE='42501'; END IF;
+    INSERT INTO webos_assets.warranty_installation VALUES(record_id,who,team,asset_ref,item_id,equip,picked.registration,
+        assignment,installed.accepted,(installed.record->>'date')::date,expiry,warranty_terms,supplier_id,customer_id,denomination);
+    RETURN jsonb_build_object('id',record_id);
+END $$;
+
+CREATE FUNCTION webos_assets.warranty_callback_choices(installation_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE i webos_assets.warranty_installation; who text:=webos_files.actor_for('read');
+BEGIN
+    SELECT * INTO i FROM webos_assets.warranty_installation WHERE id=installation_id AND manager=who;
+    IF NOT FOUND OR webos_teams.manager(i.business)<>who THEN RAISE EXCEPTION 'Warranty dispatcher required' USING ERRCODE='42501'; END IF;
+    RETURN coalesce((SELECT jsonb_agg(x) FROM webos_field_service.equipment_visit_candidates(i.business) x
+        WHERE (x->>'date')::date>=i.installed_on AND x->>'id'<>i.install_visit::text
+          AND x->>'worker' NOT IN (i.supplier,i.customer)
+          AND NOT EXISTS(SELECT FROM webos_assets.service_visit v WHERE v.assignment::text=x->>'id')
+          AND NOT EXISTS(SELECT FROM webos_assets.warranty_callback c WHERE c.id::text=x->>'id')),'[]');
+END $$;
+
+CREATE FUNCTION webos_assets.warranty_open_case(installation_id uuid,assignment uuid,quote_amount bigint,issue text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE i webos_assets.warranty_installation; who text; current_visit jsonb; prior webos_assets.warranty_callback;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4857,hashtext(assignment::text));
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    SELECT * INTO i FROM webos_assets.warranty_installation WHERE id=installation_id AND manager=who;
+    IF NOT FOUND OR webos_teams.manager(i.business)<>who THEN RAISE EXCEPTION 'Warranty dispatcher required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_assets.warranty_callback WHERE id=assignment;
+    IF FOUND THEN
+        IF (prior.installation,prior.estimate,prior.complaint) IS DISTINCT FROM (installation_id,quote_amount,issue) THEN
+            RAISE EXCEPTION 'This visit is already linked to a warranty callback' USING ERRCODE='WF409'; END IF;
+        RETURN jsonb_build_object('id',assignment);
+    END IF;
+    SELECT x INTO current_visit FROM jsonb_array_elements(webos_assets.warranty_callback_choices(installation_id)) x
+        WHERE x->>'id'=assignment::text;
+    IF NOT FOUND OR quote_amount IS NULL OR quote_amount<=0 OR quote_amount>9007199254740991
+        OR issue IS NULL OR length(btrim(issue)) NOT BETWEEN 1 AND 2000 THEN
+        RAISE EXCEPTION 'Choose a current callback visit, its estimate and the repeat fault' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_invoice.minor_units(to_jsonb(quote_amount/100.0),i.currency);
+    INSERT INTO webos_assets.warranty_callback VALUES(assignment,installation_id,current_visit->>'worker',
+        (current_visit->>'date')::date,quote_amount,issue);
+    RETURN jsonb_build_object('id',assignment);
+END $$;
+
+CREATE FUNCTION webos_assets.warranty_role(case_id uuid,who text) RETURNS text
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE i webos_assets.warranty_installation; tech text;
+BEGIN
+    SELECT inst.* INTO i FROM webos_assets.warranty_callback c JOIN webos_assets.warranty_installation inst ON inst.id=c.installation
+        WHERE c.id=case_id;
+    IF FOUND THEN
+        IF i.manager=who AND EXISTS(SELECT FROM webos_teams.member m WHERE (m.business,m.subject,m.role)=(i.business,who,'manager')) THEN
+            RETURN 'dispatcher';
+        END IF;
+        IF i.supplier=who AND EXISTS(SELECT FROM webos_assets.warranty_parties(i.business,'supplier') p WHERE p->>'id'=who)
+            THEN RETURN 'supplier'; END IF;
+        SELECT c.worker INTO tech FROM webos_assets.warranty_callback c WHERE c.id=case_id;
+        IF tech=who AND EXISTS(SELECT FROM jsonb_array_elements(webos_field_service.my_visits()) v WHERE v->>'assignment'=case_id::text)
+            THEN RETURN 'technician'; END IF;
+    END IF;
+    RAISE EXCEPTION 'Assigned warranty callback required' USING ERRCODE='42501';
+END $$;
+
+CREATE FUNCTION webos_assets.warranty_list(lane text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog SET jit=off AS $$
+DECLARE who text:=webos_files.actor_for('read'); visits jsonb:='[]';
+BEGIN
+    IF lane='field' AND EXISTS(SELECT FROM webos_assets.warranty_callback WHERE worker=who) THEN
+        visits:=webos_field_service.my_visits();
+    END IF;
+    RETURN jsonb_build_object(
+      'businesses',CASE WHEN lane='assets' AND webos_teams.available_to(who) THEN
+          coalesce((SELECT jsonb_agg(jsonb_build_object('id',b.id,'name',b.name)) FROM webos_teams.my_businesses() b
+              WHERE b.role='manager'),'[]') ELSE '[]'::jsonb END,
+      'installations',coalesce((SELECT jsonb_agg(jsonb_build_object('id',i.id,'name',a.name,'serial',a.serial,
+          'installedOn',i.installed_on,'expires',i.expires,'terms',i.terms,'supplier',s.username,'customer',customer.username,
+          'revision',f.item::text||'.'||f.ordinal) ORDER BY i.installed_on DESC,a.name)
+          FROM webos_assets.warranty_installation i JOIN webos_exchange.file_revision origin ON origin.revision=i.source
+          JOIN webos_exchange.file_revision f ON f.revision=i.field_revision
+          JOIN LATERAL webos_assets.service_equipment(origin.owner_subject,origin.item,origin.ordinal) a ON a.equipment=i.equipment
+          JOIN webos_identity.account s ON s.subject=i.supplier JOIN webos_identity.account customer ON customer.subject=i.customer
+          WHERE lane='assets' AND i.manager=who AND EXISTS(SELECT FROM webos_teams.member m WHERE
+              (m.business,m.subject,m.role)=(i.business,who,'manager'))),'[]'),
+      'callbacks',coalesce((SELECT jsonb_agg(jsonb_build_object('id',c.id,'name',a.name,'serial',a.serial,'scheduled',c.scheduled,
+          'technician',c.worker=who,'status',CASE WHEN d.callback IS NOT NULL THEN 'Reviewed'
+              WHEN s.callback IS NOT NULL THEN 'Supplier answered' WHEN r.callback IS NOT NULL THEN 'Diagnosed' ELSE 'Scheduled' END)
+          ORDER BY c.scheduled DESC,c.id)
+          FROM webos_assets.warranty_callback c JOIN webos_assets.warranty_installation i ON i.id=c.installation
+          JOIN webos_exchange.file_revision origin ON origin.revision=i.source
+          JOIN LATERAL webos_assets.service_equipment(origin.owner_subject,origin.item,origin.ordinal) a ON a.equipment=i.equipment
+          LEFT JOIN webos_assets.warranty_diagnosis r ON r.callback=c.id
+          LEFT JOIN webos_assets.warranty_supplier s ON s.callback=c.id
+          LEFT JOIN webos_assets.warranty_decision d ON d.callback=c.id
+          WHERE (lane<>'billing' OR d.callback IS NOT NULL)
+            AND (i.manager=who AND EXISTS(SELECT FROM webos_teams.member m WHERE (m.business,m.subject,m.role)=(i.business,who,'manager'))
+              OR lane='field' AND i.supplier=who AND EXISTS(SELECT FROM webos_assets.warranty_parties(i.business,'supplier') p WHERE p->>'id'=who)
+              OR lane='field' AND c.worker=who AND EXISTS(SELECT FROM jsonb_array_elements(visits) v WHERE v->>'assignment'=c.id::text))),'[]'));
+END $$;
+
+CREATE FUNCTION webos_assets.warranty_open(case_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); access text:=webos_assets.warranty_role(case_id,who); active jsonb;
+BEGIN
+    IF access='technician' THEN
+        SELECT v INTO active FROM jsonb_array_elements(webos_field_service.my_visits()) v WHERE v->>'assignment'=case_id::text;
+    END IF;
+    RETURN (SELECT jsonb_build_object('id',c.id,'role',access,'equipment',a.name,'serial',a.serial,'location',a.location,
+        'scheduled',c.scheduled,'complaint',c.complaint,'estimate',c.estimate,'currency',i.currency,
+        'supplier',supplier.username,'customer',CASE WHEN access='dispatcher' THEN customer.username END,
+        'assetRevision',origin.item::text||'.'||origin.ordinal,'installedOn',i.installed_on,'expires',i.expires,'terms',i.terms,
+        'withinTerm',c.scheduled<=i.expires,'installationRevision',install.item::text||'.'||install.ordinal,
+        'fieldRevision',CASE WHEN access='technician' AND d.callback IS NULL THEN active->>'revision' END,
+        'diagnosis',CASE WHEN d.callback IS NOT NULL THEN jsonb_build_object('fault',d.fault,'repair',d.repair,'by',worker.username,
+            'revision',diagnosed.item::text||'.'||diagnosed.ordinal) END,
+        'responsibility',CASE WHEN s.callback IS NOT NULL THEN jsonb_build_object('note',s.responsibility,'covered',s.covered,
+            'by',supplier.username,'at',s.recorded_at) END,
+        'decision',CASE WHEN r.callback IS NOT NULL THEN jsonb_build_object('coverage',r.coverage,'reason',r.reason,'by',manager.username,
+            'customerDue',CASE WHEN access='dispatcher' THEN r.customer_due END,
+            'absorbed',CASE WHEN access='dispatcher' THEN c.estimate-s.covered-r.customer_due END,'at',r.reviewed_at) END,
+        'invoice',CASE WHEN b.callback IS NOT NULL AND access='dispatcher' THEN jsonb_build_object('project',b.project,
+            'id',b.invoice,'number',b.number,'draftRevision',draft.item::text||'.'||draft.ordinal,
+            'issuedRevision',issued.item::text||'.'||issued.ordinal,'voidedRevision',voided.item::text||'.'||voided.ordinal) END)
+        FROM webos_assets.warranty_callback c JOIN webos_assets.warranty_installation i ON i.id=c.installation
+        JOIN webos_exchange.file_revision origin ON origin.revision=i.source JOIN webos_exchange.file_revision install ON install.revision=i.field_revision
+        JOIN LATERAL webos_assets.service_equipment(origin.owner_subject,origin.item,origin.ordinal) a ON a.equipment=i.equipment
+        JOIN webos_identity.account manager ON manager.subject=i.manager JOIN webos_identity.account supplier ON supplier.subject=i.supplier
+        JOIN webos_identity.account customer ON customer.subject=i.customer JOIN webos_identity.account worker ON worker.subject=c.worker
+        LEFT JOIN webos_assets.warranty_diagnosis d ON d.callback=c.id LEFT JOIN webos_exchange.file_revision diagnosed ON diagnosed.revision=d.field_revision
+        LEFT JOIN webos_assets.warranty_supplier s ON s.callback=c.id LEFT JOIN webos_assets.warranty_decision r ON r.callback=c.id
+        LEFT JOIN webos_assets.warranty_invoice b ON b.callback=c.id LEFT JOIN webos_exchange.file_revision draft ON draft.revision=b.draft
+        LEFT JOIN webos_exchange.file_revision issued ON issued.revision=b.issued
+        LEFT JOIN webos_exchange.file_revision voided ON voided.revision=b.voided WHERE c.id=case_id);
+END $$;
+
+CREATE FUNCTION webos_assets.warranty_diagnose(case_id uuid,nonce uuid,expected text,repeat_fault text,work_done text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; prior webos_assets.warranty_diagnosis; team uuid; completed jsonb; revision_id bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    IF webos_assets.warranty_role(case_id,who)<>'technician' THEN RAISE EXCEPTION 'Assigned warranty technician required' USING ERRCODE='42501'; END IF;
+    SELECT i.business INTO STRICT team FROM webos_assets.warranty_callback c
+      JOIN webos_assets.warranty_installation i ON i.id=c.installation WHERE c.id=case_id;
+    SELECT * INTO prior FROM webos_assets.warranty_diagnosis WHERE callback=case_id;
+    IF FOUND THEN
+        IF (prior.request_id,prior.expected,prior.fault,prior.repair) IS DISTINCT FROM (nonce,expected,repeat_fault,work_done) THEN
+            RAISE EXCEPTION 'This callback already has a signed diagnosis' USING ERRCODE='WF409'; END IF;
+        PERFORM webos_field_service.complete_visit(team,case_id,nonce,expected);
+        RETURN webos_assets.warranty_open(case_id);
+    END IF;
+    IF nonce IS NULL OR expected IS NULL OR repeat_fault IS NULL OR length(btrim(repeat_fault)) NOT BETWEEN 1 AND 2000
+        OR work_done IS NULL OR length(btrim(work_done)) NOT BETWEEN 1 AND 4000 THEN
+        RAISE EXCEPTION 'Record the repeat failure and the repair performed' USING ERRCODE='22023'; END IF;
+    completed:=webos_field_service.complete_visit(team,case_id,nonce,expected);
+    SELECT r.accepted INTO STRICT revision_id FROM webos_field_service.visit_receipt r
+    JOIN webos_exchange.file_revision f ON f.revision=r.accepted
+    WHERE r.assignment=case_id AND r.request_id=nonce AND f.item::text||'.'||f.ordinal=completed->>'acceptedRevision';
+    INSERT INTO webos_assets.warranty_diagnosis VALUES(case_id,nonce,expected,revision_id,repeat_fault,work_done);
+    RETURN webos_assets.warranty_open(case_id);
+END $$;
+
+CREATE FUNCTION webos_assets.warranty_supplier_reply(case_id uuid,nonce uuid,accepted_amount bigint,statement text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; prior webos_assets.warranty_supplier; estimate bigint; denomination text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    IF webos_assets.warranty_role(case_id,who)<>'supplier' THEN RAISE EXCEPTION 'Addressed warranty supplier required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_assets.warranty_supplier WHERE callback=case_id;
+    IF FOUND THEN
+        IF (prior.request_id,prior.covered,prior.responsibility) IS DISTINCT FROM (nonce,accepted_amount,statement) THEN
+            RAISE EXCEPTION 'Supplier responsibility is already signed' USING ERRCODE='WF409'; END IF;
+        RETURN webos_assets.warranty_open(case_id);
+    END IF;
+    SELECT c.estimate,i.currency INTO estimate,denomination FROM webos_assets.warranty_callback c
+        JOIN webos_assets.warranty_installation i ON i.id=c.installation JOIN webos_assets.warranty_diagnosis d ON d.callback=c.id
+        WHERE c.id=case_id;
+    IF NOT FOUND OR nonce IS NULL OR accepted_amount IS NULL OR accepted_amount NOT BETWEEN 0 AND estimate
+        OR statement IS NULL OR length(btrim(statement)) NOT BETWEEN 1 AND 2000 THEN
+        RAISE EXCEPTION 'Review the signed diagnosis and state the supplier’s responsibility within the estimate' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_invoice.minor_units(to_jsonb(accepted_amount/100.0),denomination);
+    INSERT INTO webos_assets.warranty_supplier(callback,request_id,signer,covered,responsibility)
+        VALUES(case_id,nonce,who,accepted_amount,statement);
+    RETURN webos_assets.warranty_open(case_id);
+END $$;
+
+CREATE FUNCTION webos_assets.warranty_review(case_id uuid,nonce uuid,classification text,customer_amount bigint,decision_note text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; prior webos_assets.warranty_decision; estimate bigint; covered bigint; denomination text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    IF webos_assets.warranty_role(case_id,who)<>'dispatcher' THEN RAISE EXCEPTION 'Warranty reviewer required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_assets.warranty_decision WHERE callback=case_id;
+    IF FOUND THEN
+        IF (prior.request_id,prior.coverage,prior.customer_due,prior.reason) IS DISTINCT FROM (nonce,classification,customer_amount,decision_note) THEN
+            RAISE EXCEPTION 'The warranty review is already signed' USING ERRCODE='WF409'; END IF;
+        RETURN webos_assets.warranty_open(case_id);
+    END IF;
+    SELECT c.estimate,s.covered,i.currency INTO estimate,covered,denomination FROM webos_assets.warranty_callback c
+        JOIN webos_assets.warranty_installation i ON i.id=c.installation JOIN webos_assets.warranty_supplier s ON s.callback=c.id
+        WHERE c.id=case_id;
+    IF NOT FOUND OR nonce IS NULL OR customer_amount IS NULL OR customer_amount NOT BETWEEN 0 AND estimate-covered
+        OR classification IS DISTINCT FROM (CASE WHEN covered=estimate THEN 'full' WHEN covered>0 THEN 'partial' ELSE 'declined' END)
+        OR decision_note IS NULL OR length(btrim(decision_note)) NOT BETWEEN 1 AND 2000 THEN
+        RAISE EXCEPTION 'Review the supplier’s signed coverage and approve a customer charge within the uncovered amount' USING ERRCODE='WF409'; END IF;
+    PERFORM webos_invoice.minor_units(to_jsonb(customer_amount/100.0),denomination);
+    INSERT INTO webos_assets.warranty_decision(callback,request_id,signer,coverage,customer_due,reason)
+        VALUES(case_id,nonce,who,classification,customer_amount,decision_note);
+    RETURN webos_assets.warranty_open(case_id);
+END $$;
+
+CREATE FUNCTION webos_assets.warranty_invoice_options(case_id uuid,project_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); doc jsonb;
+BEGIN
+    IF webos_assets.warranty_role(case_id,who)<>'dispatcher' THEN RAISE EXCEPTION 'Warranty reviewer required' USING ERRCODE='42501'; END IF;
+    SELECT convert_from(f.body,'UTF8')::jsonb INTO STRICT doc FROM webos_invoice.open_project(project_id,expected) f;
+    RETURN coalesce((SELECT jsonb_agg(jsonb_build_object('id',b->>'id','name',b->>'name') ORDER BY b->>'name',b->>'id')
+        FROM jsonb_array_elements(doc#>'{backup,clients}') b WHERE b->>'deletedAt' IS NULL),'[]');
+END $$;
+
+CREATE FUNCTION webos_assets.warranty_make_invoice(case_id uuid,project_id uuid,expected text,client_id text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; decision webos_assets.warranty_decision; i webos_assets.warranty_installation; prior webos_assets.warranty_invoice;
+    edition record; accepted record; doc jsonb; bill jsonb; issue_day date; days integer; pos text[]; reference_id bigint;
+    invoice_id text:='warranty-'||case_id::text; invoice_number text:='W-'||upper(left(replace(case_id::text,'-',''),12)); name text;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    IF webos_assets.warranty_role(case_id,who)<>'dispatcher' THEN RAISE EXCEPTION 'Warranty reviewer required' USING ERRCODE='42501'; END IF;
+    SELECT * INTO prior FROM webos_assets.warranty_invoice WHERE callback=case_id;
+    IF FOUND THEN
+        IF (prior.project,prior.client) IS DISTINCT FROM (project_id,client_id) THEN
+            RAISE EXCEPTION 'The customer charge already has an invoice in another book or for another client' USING ERRCODE='WF409'; END IF;
+        RETURN webos_assets.warranty_open(case_id);
+    END IF;
+    SELECT * INTO decision FROM webos_assets.warranty_decision WHERE callback=case_id;
+    IF NOT FOUND OR decision.customer_due<=0 THEN
+        RAISE EXCEPTION 'A reviewed positive customer charge is required to create an invoice' USING ERRCODE='WF409'; END IF;
+    SELECT inst.* INTO STRICT i FROM webos_assets.warranty_callback c JOIN webos_assets.warranty_installation inst ON inst.id=c.installation
+        WHERE c.id=case_id;
+    SELECT a.name INTO STRICT name FROM webos_exchange.file_revision f
+      JOIN LATERAL webos_assets.service_equipment(f.owner_subject,f.item,f.ordinal) a
+      ON (a.equipment,a.registration)=(i.equipment,i.registration) WHERE f.revision=i.source;
+    SELECT * INTO STRICT edition FROM webos_invoice.open_project(project_id,expected);
+    doc:=convert_from(edition.body,'UTF8')::jsonb;
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(doc#>'{backup,clients}') b WHERE b->>'id'=client_id AND b->>'deletedAt' IS NULL) THEN
+        RAISE EXCEPTION 'Choose the billing client from the saved invoice book' USING ERRCODE='WF409'; END IF;
+    IF EXISTS(SELECT FROM webos_invoice.documents(doc) b WHERE b.body->>'id'=invoice_id OR b.body->>'number'=invoice_number) THEN
+        RAISE EXCEPTION 'This invoice book already uses the warranty reference' USING ERRCODE='WF409'; END IF;
+    issue_day:=(decision.reviewed_at AT TIME ZONE 'UTC')::date;
+    days:=least(3650,greatest(0,coalesce((doc#>>'{backup,settings,paymentTermsDays}')::integer,14)));
+    bill:=jsonb_build_object('id',invoice_id,'number',invoice_number,'kind','invoice','status','draft','clientId',client_id,
+        'currency',i.currency,'issueDate',issue_day,'dueDate',issue_day+days,'reference','Warranty callback '||case_id,
+        'items',jsonb_build_array(jsonb_build_object('id',invoice_id||'-charge','name',left('Customer share of warranty callback · '||name,200),
+            'qty',1,'rate',decision.customer_due/100.0)),'taxes','[]'::jsonb,'taxInclusive',false,
+        'discountType','none','discountValue',0,'payments','[]'::jsonb);
+    IF (SELECT total FROM webos_invoice.amounts(bill)) IS DISTINCT FROM decision.customer_due THEN
+        RAISE EXCEPTION 'The warranty invoice must match the approved customer share' USING ERRCODE='WF409'; END IF;
+    pos:=ARRAY['backup','docs',extract(year FROM issue_day)::integer::text];
+    doc:=jsonb_set(doc,pos,coalesce(doc#>pos,'[]')||jsonb_build_array(bill));
+    SELECT * INTO STRICT accepted FROM webos_invoice.save_project(project_id,edition.title,edition.revision,convert_to(doc::text,'UTF8'));
+    reference_id:=webos_exchange.reference(who,project_id,split_part(accepted.revision,'.',2)::bigint);
+    INSERT INTO webos_assets.warranty_invoice(callback,manager,project,client,invoice,number,draft)
+        VALUES(case_id,who,project_id,client_id,invoice_id,invoice_number,reference_id);
+    RETURN webos_assets.warranty_open(case_id);
+END $$;
+
+-- Native Invoicing still issues or voids the draft through its usual editor.
+-- This guard keeps its approved customer, reference and amount attached.
+CREATE FUNCTION webos_assets.protect_warranty_invoice() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE linked record; doc jsonb; bill jsonb; ref bigint; status text;
+BEGIN
+    IF NEW.codec IS DISTINCT FROM 'invoicing/1-json-1' OR NOT EXISTS(SELECT FROM webos_assets.warranty_invoice b
+        WHERE (b.manager,b.project)=(NEW.subject,NEW.id)) THEN RETURN NEW; END IF;
+    doc:=webos_invoice.read_native(NEW.subject,NEW.id,NEW.ordinal);
+    FOR linked IN SELECT b.*,r.customer_due,i.currency
+        FROM webos_assets.warranty_invoice b JOIN webos_assets.warranty_decision r ON r.callback=b.callback
+        JOIN webos_assets.warranty_callback c ON c.id=b.callback JOIN webos_assets.warranty_installation i ON i.id=c.installation
+        WHERE (b.manager,b.project)=(NEW.subject,NEW.id) LOOP
+        SELECT d.body INTO bill FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=linked.invoice;
+        status:=bill->>'status';
+        IF NOT FOUND OR bill->>'deletedAt' IS NOT NULL
+            OR (bill->>'kind',bill->>'clientId',bill->>'currency',bill->>'number',bill->>'reference') IS DISTINCT FROM
+                ('invoice',linked.client,linked.currency,linked.number,'Warranty callback '||linked.callback)
+            OR (SELECT total FROM webos_invoice.amounts(bill)) IS DISTINCT FROM linked.customer_due
+            OR linked.issued IS NOT NULL AND status='draft'
+            OR linked.voided IS NOT NULL AND status<>'void' THEN
+            RAISE EXCEPTION 'Keep the approved warranty invoice, customer and charge' USING ERRCODE='WF409'; END IF;
+        IF status='sent' AND linked.issued IS NULL THEN
+            ref:=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal);
+            UPDATE webos_assets.warranty_invoice SET issued=ref WHERE callback=linked.callback;
+        ELSIF status='void' AND linked.voided IS NULL THEN
+            ref:=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal);
+            UPDATE webos_assets.warranty_invoice SET voided=ref WHERE callback=linked.callback;
+        END IF;
+    END LOOP;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER retain_warranty_charge AFTER INSERT ON webos_files.revision
+    FOR EACH ROW EXECUTE FUNCTION webos_assets.protect_warranty_invoice();
+
+REVOKE ALL ON FUNCTION webos_assets.warranty_parties(uuid,text),webos_assets.warranty_install_visits(uuid),
+    webos_assets.warranty_role(uuid,text),webos_assets.protect_warranty_invoice(),
+    webos_assets.warranty_install_options(uuid,uuid,text),
+    webos_assets.warranty_install(uuid,uuid,uuid,text,text,uuid,date,text,text,text,text),
+    webos_assets.warranty_callback_choices(uuid),webos_assets.warranty_open_case(uuid,uuid,bigint,text),
+    webos_assets.warranty_list(text),webos_assets.warranty_open(uuid),webos_assets.warranty_diagnose(uuid,uuid,text,text,text),
+    webos_assets.warranty_supplier_reply(uuid,uuid,bigint,text),webos_assets.warranty_review(uuid,uuid,text,bigint,text),
+    webos_assets.warranty_invoice_options(uuid,uuid,text),webos_assets.warranty_make_invoice(uuid,uuid,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_assets.warranty_install_options(uuid,uuid,text),
+    webos_assets.warranty_install(uuid,uuid,uuid,text,text,uuid,date,text,text,text,text),
+    webos_assets.warranty_callback_choices(uuid),webos_assets.warranty_open_case(uuid,uuid,bigint,text),
+    webos_assets.warranty_list(text),webos_assets.warranty_open(uuid),webos_assets.warranty_diagnose(uuid,uuid,text,text,text),
+    webos_assets.warranty_supplier_reply(uuid,uuid,bigint,text),webos_assets.warranty_review(uuid,uuid,text,bigint,text),
+    webos_assets.warranty_invoice_options(uuid,uuid,text),webos_assets.warranty_make_invoice(uuid,uuid,text,text) TO :"files_role";
+COMMIT;

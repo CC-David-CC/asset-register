@@ -5,7 +5,7 @@ import re
 from datetime import date
 from uuid import UUID
 
-from webos_storage.policy import Denied, exact
+from webos_storage.policy import Denied, exact, integer
 from webos_storage.team_projects import TEAM_CATALOG_FIELDS, TEAM_FIELDS, dispatch_project
 
 
@@ -28,6 +28,19 @@ SERVICE_FIELDS = {
     'service-visit-choices': ('plan',),
     'service-assign': ('plan','visit','scope'),
     'service-submit': ('plan','visit','requestId','revision','work','parts','deferred','resolved','nextDue'),
+}
+WARRANTY_FIELDS = {
+    'warranty-list': ('lane',),
+    'warranty-install-options': ('business','project','revision'),
+    'warranty-install': ('record','business','project','revision','equipment','visit','expires','terms','supplier','customer','currency'),
+    'warranty-callback-choices': ('installation',),
+    'warranty-open-case': ('installation','visit','estimate','issue'),
+    'warranty-open': ('case',),
+    'warranty-diagnose': ('case','requestId','revision','fault','repair'),
+    'warranty-supplier-reply': ('case','requestId','covered','statement'),
+    'warranty-review': ('case','requestId','coverage','customerDue','reason'),
+    'warranty-invoice-options': ('case','project','revision'),
+    'warranty-make-invoice': ('case','project','revision','client'),
 }
 
 
@@ -152,6 +165,61 @@ def service_request(store, principal, request):
         return db.execute(f'SELECT webos_assets.{function}({parameters})',args).fetchone()[0]
 
 
+def warranty_request(store, principal, request):
+    op = request['operation']
+    exact(request, ('resource','operation',*WARRANTY_FIELDS[op]))
+    args = (identifier(request['case']),) if 'case' in request else ()
+    if op == 'warranty-list':
+        lane = request['lane']
+        if lane not in ('assets','field','billing'):
+            raise Denied('Choose a warranty view')
+        args = (lane,)
+    elif op in ('warranty-install-options','warranty-install','warranty-invoice-options','warranty-make-invoice'):
+        project, revision = identifier(request['project']), accepted_revision(request['revision'])
+        if not revision.startswith(project+'.'):
+            raise Denied('Choose the accepted project revision')
+        args += (project,revision)
+        if op.startswith('warranty-install'):
+            args = (identifier(request['business']),*args)
+        if op == 'warranty-install':
+            accounts = [request['supplier'],request['customer']]
+            for account in accounts:
+                if not isinstance(account,str) or not account.startswith('user:'):
+                    raise Denied('Choose the supplier and customer accounts')
+                identifier(account[5:])
+            currency = request['currency']
+            if not isinstance(currency,str) or not re.fullmatch('[A-Z]{3}',currency):
+                raise Denied('Choose the warranty currency')
+            equipment = request['equipment']
+            if not isinstance(equipment,str) or not equipment.strip() or '\x00' in equipment:
+                raise Denied('Choose registered equipment')
+            args = (identifier(request['record']),*args,equipment,identifier(request['visit']),
+                    calendar_day(request['expires']),field_text(request['terms'],2000),*accounts,currency)
+        elif op == 'warranty-make-invoice':
+            args += (field_text(request['client'],128),)
+    elif op in ('warranty-callback-choices','warranty-open-case'):
+        args = (identifier(request['installation']),)
+        if op == 'warranty-open-case':
+            args += (identifier(request['visit']),integer(request['estimate'],1,9007199254740991),field_text(request['issue'],2000))
+    elif op == 'warranty-diagnose':
+        args += (identifier(request['requestId']),accepted_revision(request['revision']),
+                 field_text(request['fault'],2000),field_text(request['repair'],4000))
+    elif op == 'warranty-supplier-reply':
+        args += (identifier(request['requestId']),integer(request['covered'],0,9007199254740991),field_text(request['statement'],2000))
+    elif op == 'warranty-review':
+        coverage = request['coverage']
+        if coverage not in ('full','partial','declined'):
+            raise Denied('Choose a warranty coverage decision')
+        args += (identifier(request['requestId']),coverage,integer(request['customerDue'],0,9007199254740991),
+                 field_text(request['reason'],2000))
+    function = op.replace('-', '_')
+    parameters = ','.join(['%s']*len(args))
+    reads = ('warranty-list','warranty-install-options','warranty-callback-choices','warranty-open','warranty-invoice-options')
+    access = store.tree if op in reads else store.mutation
+    with access(principal) as db:
+        return db.execute(f'SELECT webos_assets.{function}({parameters})',args).fetchone()[0]
+
+
 def dispatch(store, principal, request):
     if request.get('resource') != 'asset-register':
         raise Denied('Expected a Asset Register command')
@@ -162,6 +230,8 @@ def dispatch(store, principal, request):
         return project_request(store, principal, request)
     if op in SERVICE_FIELDS:
         return service_request(store, principal, request)
+    if op in WARRANTY_FIELDS:
+        return warranty_request(store, principal, request)
     if op in TEAM_FIELDS or op in TEAM_CATALOG_FIELDS:
         return dispatch_project(store, principal, request, app='asset-register', catalog_projects=True)
     raise Denied('Unknown Asset Register command')
