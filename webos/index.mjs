@@ -18,6 +18,8 @@ export function mount(host) {
     if (!context.valid() || controller.signal.aborted) return;
     const {installUtilityMetering}=await import('./utility-metering.mjs');
     installUtilityMetering(view,context,controller.signal,host,true);
+    const {installPublicWorks}=await import('./public-works.mjs');
+    installPublicWorks(view,context,controller.signal,host,true);
     const {installEquipmentService}=await import('./equipment-service.mjs');
     installEquipmentService(view,context,controller.signal,true);
     const {installWarrantyCallbacks}=await import('./warranty-callbacks.mjs');

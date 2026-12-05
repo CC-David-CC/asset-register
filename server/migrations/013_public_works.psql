@@ -1,0 +1,634 @@
+BEGIN;
+
+-- Capital works use the actual accepted Assets, Contracts, Field Service and Fleet
+-- revisions. Changes, decisions and visit results are separate signed facts.
+CREATE TABLE webos_assets.works_project (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_business.workspace,
+    superintendent text NOT NULL REFERENCES webos_identity.subject,
+    contractor text NOT NULL REFERENCES webos_identity.subject,
+    asset_item uuid NOT NULL,
+    equipment text NOT NULL,
+    registration text NOT NULL,
+    asset_origin bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    closure bigint NOT NULL UNIQUE REFERENCES webos_exchange.file_revision,
+    contract_revision bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    contract text NOT NULL,
+    title text NOT NULL,
+    closure_reason text NOT NULL,
+    currency text NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    contract_minor bigint NOT NULL CHECK (contract_minor BETWEEN 1 AND 9007199254740991),
+    starts date NOT NULL,
+    ends date CHECK (ends>=starts),
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK (contractor<>superintendent),
+    UNIQUE(business,contract_revision,contract)
+);
+CREATE TABLE webos_assets.works_milestone (
+    id uuid PRIMARY KEY,
+    project uuid NOT NULL REFERENCES webos_assets.works_project,
+    title text NOT NULL,
+    scope text NOT NULL,
+    due date NOT NULL,
+    original_minor bigint NOT NULL CHECK (original_minor>=0),
+    needs_haul boolean NOT NULL,
+    sequence integer NOT NULL CHECK (sequence>0),
+    UNIQUE(project,sequence),
+    UNIQUE(project,title)
+);
+CREATE TABLE webos_assets.works_change (
+    id uuid PRIMARY KEY,
+    milestone uuid NOT NULL REFERENCES webos_assets.works_milestone,
+    proposed_by text NOT NULL REFERENCES webos_identity.subject,
+    proposed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    scope text NOT NULL,
+    reason text NOT NULL,
+    due date NOT NULL,
+    delta_minor bigint NOT NULL
+);
+CREATE TABLE webos_assets.works_decision (
+    change uuid PRIMARY KEY REFERENCES webos_assets.works_change,
+    request_id uuid NOT NULL UNIQUE,
+    signed_by text NOT NULL REFERENCES webos_identity.subject,
+    accepted boolean NOT NULL,
+    note text NOT NULL,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_assets.works_visit (
+    assignment uuid PRIMARY KEY REFERENCES webos_field_service.visit_assignment,
+    milestone uuid NOT NULL REFERENCES webos_assets.works_milestone,
+    terms uuid REFERENCES webos_assets.works_decision(change),
+    kind text NOT NULL CHECK (kind IN ('work','inspection')),
+    worker text NOT NULL REFERENCES webos_identity.subject,
+    scheduled date NOT NULL,
+    inspected_work uuid REFERENCES webos_assets.works_visit,
+    CHECK ((kind='inspection')=(inspected_work IS NOT NULL))
+);
+CREATE TABLE webos_assets.works_result (
+    visit uuid PRIMARY KEY REFERENCES webos_assets.works_visit,
+    request_id uuid NOT NULL UNIQUE,
+    request_revision text NOT NULL,
+    revision bigint NOT NULL UNIQUE REFERENCES webos_exchange.file_revision,
+    note text NOT NULL,
+    passed boolean,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE webos_assets.works_haul (
+    id uuid PRIMARY KEY,
+    milestone uuid NOT NULL REFERENCES webos_assets.works_milestone,
+    source bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    depot text NOT NULL,
+    stop text[] NOT NULL,
+    evidence jsonb NOT NULL,
+    cause text NOT NULL,
+    linked_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE(milestone,source,depot,stop)
+);
+CREATE TABLE webos_assets.works_return (
+    project uuid PRIMARY KEY REFERENCES webos_assets.works_project,
+    request_id uuid NOT NULL UNIQUE,
+    signed_by text NOT NULL REFERENCES webos_identity.subject,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    condition text NOT NULL CHECK (condition IN ('Good','Fair')),
+    note text NOT NULL,
+    stamp text NOT NULL,
+    asset_revision bigint UNIQUE REFERENCES webos_exchange.file_revision
+);
+CREATE INDEX works_projects_by_asset ON webos_assets.works_project(superintendent,asset_item,equipment);
+CREATE INDEX works_changes_by_milestone ON webos_assets.works_change(milestone,proposed_at);
+CREATE INDEX works_visits_by_worker ON webos_assets.works_visit(worker,assignment);
+CREATE INDEX works_visits_by_milestone ON webos_assets.works_visit(milestone,terms);
+DO $$
+DECLARE rel regclass;
+BEGIN
+    FOREACH rel IN ARRAY ARRAY['webos_assets.works_project'::regclass,'webos_assets.works_milestone'::regclass,
+        'webos_assets.works_change'::regclass,'webos_assets.works_decision'::regclass,'webos_assets.works_visit'::regclass,
+        'webos_assets.works_result'::regclass,'webos_assets.works_haul'::regclass,'webos_assets.works_return'::regclass] LOOP
+        EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY',rel);
+    END LOOP;
+END $$;
+
+CREATE FUNCTION webos_assets.works_manager(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(webos_business.owns(team,who) OR webos_business.allowed(team,team,who,'manage'),false)
+$$;
+
+CREATE FUNCTION webos_assets.works_active(project_id uuid,who text) RETURNS webos_assets.works_project
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE p webos_assets.works_project;
+BEGIN
+    SELECT * INTO p FROM webos_assets.works_project v WHERE v.id=project_id;
+    IF NOT FOUND OR p.superintendent IS DISTINCT FROM who OR NOT webos_assets.works_manager(p.business,who) THEN
+        RAISE EXCEPTION 'The original works superintendent is required' USING ERRCODE='WP403'; END IF;
+    IF EXISTS(SELECT FROM webos_assets.works_return r WHERE r.project=p.id) THEN
+        RAISE EXCEPTION 'The infrastructure is already back in service' USING ERRCODE='WP409'; END IF;
+    RETURN p;
+END $$;
+
+CREATE FUNCTION webos_assets.works_choices(team uuid,item_id uuid,expected text,contract_book uuid,contract_expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('asset-register/1-json-1','read'); edition bigint; contract_edition bigint;
+BEGIN
+    IF NOT webos_assets.works_manager(team,who) THEN RAISE EXCEPTION 'Works superintendent required' USING ERRCODE='WP403'; END IF;
+    PERFORM webos_files.require_app_project('contracts/1-json-1','read');
+    SELECT ordinal INTO edition FROM webos_files.current_app_project f WHERE (f.subject,f.id,f.codec)=(who,item_id,'asset-register/1-json-1');
+    SELECT ordinal INTO contract_edition FROM webos_files.current_app_project f
+        WHERE (f.subject,f.id,f.codec)=(who,contract_book,'contracts/1-json-1');
+    IF edition IS NULL OR contract_edition IS NULL OR (item_id::text||'.'||edition,contract_book::text||'.'||contract_edition)
+        IS DISTINCT FROM (expected,contract_expected) THEN
+        RAISE EXCEPTION 'Open the latest saved Asset Register and Contracts projects' USING ERRCODE='WP409'; END IF;
+    IF EXISTS(SELECT FROM webos_teams.working_copy c WHERE c.worker=who AND c.item IN (item_id,contract_book))
+        OR EXISTS(SELECT FROM webos_teams.project t WHERE t.owner_subject=who AND t.item IN (item_id,contract_book) AND t.business<>team) THEN
+        RAISE EXCEPTION 'Choose the original projects belonging to this works department' USING ERRCODE='WP409'; END IF;
+    RETURN jsonb_build_object('assets',coalesce((SELECT jsonb_agg(jsonb_build_object('id',e.equipment,'name',e.name,'serial',e.serial,
+        'location',e.location) ORDER BY e.name,e.equipment) FROM webos_assets.service_equipment(who,item_id,edition) e
+        WHERE e.state IN ('register','return','repaired','recover')),'[]'),
+      'contracts',coalesce((SELECT jsonb_agg(jsonb_build_object('id',c.id,'title',c.title,'value',c.amount::text,
+        'currency',coalesce(c.currency,b.default_currency),'contact',p.name) ORDER BY c.title,c.id)
+        FROM webos_contracts.book b JOIN webos_contracts.contract c ON c.book=b.book
+        LEFT JOIN webos_contracts.contact p ON (p.book,p.id)=(b.book,c.contact)
+        WHERE (b.owner_subject,b.item,b.ordinal)=(who,contract_book,contract_edition)
+        AND c.status='active' AND c.kind IN ('service','vendor','other') AND c.amount>0
+        AND coalesce(c.currency,b.default_currency) IS NOT NULL),'[]'),
+      'contractors',coalesce((SELECT jsonb_agg(u.data) FROM webos_assets.warranty_parties(team,'supplier') u(data)
+        WHERE u.data->>'id'<>who),'[]'));
+END $$;
+
+CREATE FUNCTION webos_assets.works_append_asset(doc jsonb,equipment_id text,event_kind text,event_stamp text,event_condition text,event_note text)
+RETURNS jsonb LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE matched record; site jsonb; path text[];
+BEGIN
+    SELECT value AS asset,n INTO STRICT matched FROM jsonb_array_elements(doc->'assets') WITH ORDINALITY x(value,n)
+        WHERE value->>'id'=equipment_id;
+    SELECT h->'site' INTO site FROM jsonb_array_elements(matched.asset->'history') WITH ORDINALITY x(h,n)
+        WHERE h->>'kind' IN ('register','transfer') ORDER BY n DESC LIMIT 1;
+    path:=ARRAY['assets',(matched.n-1)::text,'history'];
+    RETURN jsonb_set(doc,path,(doc#>path)||jsonb_build_array(jsonb_build_object('kind',event_kind,'at',event_stamp,
+        'condition',event_condition,'note',event_note,'person','','due','')||CASE WHEN site IS NULL OR site='null'::jsonb
+        THEN '{}'::jsonb ELSE jsonb_build_object('site',site) END));
+END $$;
+
+CREATE FUNCTION webos_assets.works_start(target uuid,team uuid,item_id uuid,expected text,equipment_id text,contract_book uuid,
+    contract_expected text,agreement text,contractor_id text,caption text,reason text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; prior webos_assets.works_project; choices jsonb; current_book record; contract_row record; e record;
+    original bigint; contract_ref bigint; asset_closed bigint; accepted record; stamp text; doc jsonb; decimal_value numeric;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    IF NOT webos_assets.works_manager(team,who) THEN RAISE EXCEPTION 'Works superintendent required' USING ERRCODE='WP403'; END IF;
+    SELECT * INTO prior FROM webos_assets.works_project x WHERE x.id=target;
+    IF FOUND THEN
+        IF (prior.business,prior.superintendent,prior.asset_item,prior.equipment,prior.contract,prior.contractor,prior.title,prior.closure_reason)
+            IS DISTINCT FROM (team,who,item_id,equipment_id,agreement,contractor_id,caption,reason)
+          OR NOT EXISTS(SELECT FROM webos_exchange.file_revision f WHERE f.revision=prior.asset_origin AND f.item::text||'.'||f.ordinal=expected)
+          OR NOT EXISTS(SELECT FROM webos_exchange.file_revision f WHERE f.revision=prior.contract_revision AND f.item=contract_book
+             AND f.item::text||'.'||f.ordinal=contract_expected) THEN
+            RAISE EXCEPTION 'The works reference belongs to a different project' USING ERRCODE='WP409'; END IF;
+        RETURN (SELECT jsonb_build_object('id',target,'assetRevision',f.item::text||'.'||f.ordinal)
+            FROM webos_exchange.file_revision f WHERE f.revision=prior.closure);
+    END IF;
+    choices:=webos_assets.works_choices(team,item_id,expected,contract_book,contract_expected);
+    IF target IS NULL OR coalesce(length(btrim(caption)),0) NOT BETWEEN 1 AND 160
+        OR coalesce(length(btrim(reason)),0) NOT BETWEEN 1 AND 400 OR NOT EXISTS(SELECT FROM jsonb_array_elements(choices->'assets') a
+        WHERE a->>'id'=equipment_id) OR NOT EXISTS(SELECT FROM jsonb_array_elements(choices->'contracts') c WHERE c->>'id'=agreement)
+        OR NOT EXISTS(SELECT FROM jsonb_array_elements(choices->'contractors') a WHERE a->>'id'=contractor_id) THEN
+        RAISE EXCEPTION 'Choose an available asset, active agreement and eligible contractor, and give the closure reason' USING ERRCODE='WP422'; END IF;
+    PERFORM webos_teams.bind_app_project(team,item_id,expected,'asset-register/1-json-1');
+    PERFORM webos_teams.bind_app_project(team,contract_book,contract_expected,'contracts/1-json-1');
+    original:=webos_exchange.catalog_reference('asset-register/1-json-1',who,item_id,expected);
+    contract_ref:=webos_exchange.catalog_reference('contracts/1-json-1',who,contract_book,contract_expected);
+    SELECT c.amount,coalesce(c.currency,k.default_currency) AS currency,c.starts,c.ends INTO STRICT contract_row
+        FROM webos_exchange.file_revision f JOIN webos_contracts.book k ON (k.owner_subject,k.item,k.ordinal)=(f.owner_subject,f.item,f.ordinal)
+        JOIN webos_contracts.contract c ON c.book=k.book WHERE f.revision=contract_ref AND c.id=agreement;
+    decimal_value:=contract_row.amount*100;
+    IF decimal_value<>trunc(decimal_value) OR decimal_value NOT BETWEEN 1 AND 9007199254740991
+        OR (contract_row.currency='JPY' AND mod(decimal_value,100)<>0) THEN
+        RAISE EXCEPTION 'The contract needs an exact native currency amount' USING ERRCODE='WP422'; END IF;
+    SELECT * INTO STRICT current_book FROM webos_assets.open_project(item_id,expected);
+    SELECT a.* INTO STRICT e FROM webos_exchange.file_revision f
+      CROSS JOIN LATERAL webos_assets.service_equipment(f.owner_subject,f.item,f.ordinal) a
+      WHERE f.revision=original AND a.equipment=equipment_id;
+    stamp:=to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"');
+    doc:=webos_assets.works_append_asset(convert_from(current_book.body,'UTF8')::jsonb,equipment_id,'repair',stamp,'Damaged',
+        'Public works '||target||' · '||reason);
+    SELECT * INTO STRICT accepted FROM webos_assets.save_project(item_id,current_book.title,expected,convert_to(doc::text,'UTF8'));
+    asset_closed:=webos_exchange.reference(who,item_id,split_part(accepted.revision,'.',2)::bigint);
+    INSERT INTO webos_assets.works_project(id,business,superintendent,contractor,asset_item,equipment,registration,asset_origin,closure,
+        contract_revision,contract,title,closure_reason,currency,contract_minor,starts,ends)
+    VALUES(target,team,who,contractor_id,item_id,equipment_id,e.registration,original,asset_closed,contract_ref,agreement,caption,reason,
+        contract_row.currency,decimal_value::bigint,coalesce(nullif(contract_row.starts,'')::date,(clock_timestamp() AT TIME ZONE 'UTC')::date),
+        nullif(contract_row.ends,'')::date);
+    RETURN jsonb_build_object('id',target,'assetRevision',accepted.revision);
+END $$;
+
+CREATE VIEW webos_assets.works_terms AS
+    SELECT m.id AS milestone,latest.change,coalesce(latest.scope,m.scope) AS scope,coalesce(latest.due,m.due) AS due,
+        (m.original_minor+coalesce(amount.extra,0))::bigint AS amount,
+        EXISTS(SELECT FROM webos_assets.works_change ch LEFT JOIN webos_assets.works_decision d ON d.change=ch.id
+            WHERE ch.milestone=m.id AND d.change IS NULL) AS pending
+    FROM webos_assets.works_milestone m
+    LEFT JOIN LATERAL (SELECT d.change,ch.scope,ch.due FROM webos_assets.works_decision d JOIN webos_assets.works_change ch ON ch.id=d.change
+        WHERE ch.milestone=m.id AND d.accepted ORDER BY d.signed_at DESC,d.change DESC LIMIT 1) latest ON true
+    LEFT JOIN LATERAL (SELECT sum(ch.delta_minor) AS extra FROM webos_assets.works_change ch JOIN webos_assets.works_decision d ON d.change=ch.id
+        WHERE ch.milestone=m.id AND d.accepted) amount ON true;
+
+CREATE VIEW webos_assets.works_progress AS
+    SELECT m.id AS milestone,t.change AS terms,t.scope,t.due,t.amount,t.pending,
+        work.visit AS work,inspection.visit AS inspection,inspection.passed,
+        EXISTS(SELECT FROM webos_assets.works_visit v JOIN webos_field_service.visit_assignment a ON a.id=v.assignment
+            LEFT JOIN webos_assets.works_result done ON done.visit=v.assignment
+            WHERE v.milestone=m.id AND v.terms IS NOT DISTINCT FROM t.change AND done.visit IS NULL
+                AND a.revoked_at IS NULL AND a.expires_at>clock_timestamp()) AS active_visit
+    FROM webos_assets.works_milestone m JOIN webos_assets.works_terms t ON t.milestone=m.id
+    LEFT JOIN LATERAL (SELECT r.visit FROM webos_assets.works_visit v JOIN webos_assets.works_result r ON r.visit=v.assignment
+        WHERE (v.milestone,v.kind)=(m.id,'work') AND v.terms IS NOT DISTINCT FROM t.change ORDER BY r.signed_at DESC,r.visit DESC LIMIT 1) work ON true
+    LEFT JOIN LATERAL (SELECT r.visit,r.passed FROM webos_assets.works_visit v JOIN webos_assets.works_result r ON r.visit=v.assignment
+        WHERE (v.milestone,v.inspected_work)=(m.id,work.visit) AND v.kind='inspection' ORDER BY r.signed_at DESC,r.visit DESC LIMIT 1) inspection ON true;
+
+CREATE FUNCTION webos_assets.works_add_milestone(target uuid,project_id uuid,caption text,scope_text text,due_day date,
+    allocation bigint,haul boolean) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; p webos_assets.works_project; prior webos_assets.works_milestone; reserved numeric; next_sequence integer;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    p:=webos_assets.works_active(project_id,who);
+    SELECT * INTO prior FROM webos_assets.works_milestone m WHERE m.id=target;
+    IF FOUND THEN
+        IF (prior.project,prior.title,prior.scope,prior.due,prior.original_minor,prior.needs_haul)
+            IS DISTINCT FROM (project_id,caption,scope_text,due_day,allocation,haul) THEN
+            RAISE EXCEPTION 'This milestone was already filed with different terms' USING ERRCODE='WP409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    SELECT coalesce(sum(m.original_minor),0),coalesce(max(m.sequence),0)+1 INTO reserved,next_sequence
+        FROM webos_assets.works_milestone m WHERE m.project=project_id;
+    IF target IS NULL OR coalesce(length(btrim(caption)),0) NOT BETWEEN 1 AND 120
+        OR coalesce(length(btrim(scope_text)),0) NOT BETWEEN 1 AND 1000 OR due_day IS NULL OR due_day<p.starts OR due_day>p.ends
+        OR allocation IS NULL OR allocation<0 OR reserved+allocation>p.contract_minor OR haul IS NULL
+        OR (p.currency='JPY' AND mod(allocation,100)<>0) THEN
+        RAISE EXCEPTION 'Use the agreement period and remaining original contract amount for this milestone' USING ERRCODE='WP422'; END IF;
+    INSERT INTO webos_assets.works_milestone(id,project,title,scope,due,original_minor,needs_haul,sequence)
+    VALUES(target,project_id,caption,scope_text,due_day,allocation,haul,next_sequence);
+    RETURN jsonb_build_object('id',target);
+END $$;
+
+CREATE FUNCTION webos_assets.works_propose(target uuid,milestone_id uuid,scope_text text,explanation text,due_day date,
+    delta bigint) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; m webos_assets.works_milestone; p webos_assets.works_project; prior webos_assets.works_change;
+    step record; total numeric;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    SELECT * INTO m FROM webos_assets.works_milestone v WHERE v.id=milestone_id;
+    p:=webos_assets.works_active(m.project,who);
+    SELECT * INTO prior FROM webos_assets.works_change v WHERE v.id=target;
+    IF FOUND THEN
+        IF (prior.milestone,prior.proposed_by,prior.scope,prior.reason,prior.due,prior.delta_minor)
+            IS DISTINCT FROM (milestone_id,who,scope_text,explanation,due_day,delta) THEN
+            RAISE EXCEPTION 'The proposed change already has a different scope' USING ERRCODE='WP409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    SELECT * INTO STRICT step FROM webos_assets.works_progress WHERE milestone=milestone_id;
+    IF step.pending OR step.active_visit OR step.passed IS TRUE THEN
+        RAISE EXCEPTION 'Finish the pending change or visit before proposing another change' USING ERRCODE='WP409'; END IF;
+    SELECT p.contract_minor+coalesce(sum(ch.delta_minor),0) INTO total FROM webos_assets.works_change ch
+        JOIN webos_assets.works_decision d ON d.change=ch.id JOIN webos_assets.works_milestone v ON v.id=ch.milestone
+        WHERE v.project=p.id AND d.accepted;
+    IF target IS NULL OR coalesce(length(btrim(scope_text)),0) NOT BETWEEN 1 AND 1000
+        OR coalesce(length(btrim(explanation)),0) NOT BETWEEN 1 AND 400 OR due_day IS NULL OR due_day<p.starts
+        OR delta IS NULL OR (p.currency='JPY' AND mod(delta,100)<>0) OR step.amount::numeric+delta NOT BETWEEN 0 AND 9007199254740991
+        OR total+delta NOT BETWEEN 0 AND 9007199254740991 THEN
+        RAISE EXCEPTION 'Provide the revised scope, reason, date and a valid contract adjustment' USING ERRCODE='WP422'; END IF;
+    INSERT INTO webos_assets.works_change(id,milestone,proposed_by,scope,reason,due,delta_minor)
+        VALUES(target,milestone_id,who,scope_text,explanation,due_day,delta);
+    RETURN jsonb_build_object('id',target);
+END $$;
+
+CREATE FUNCTION webos_assets.works_decide(change_id uuid,nonce uuid,approval boolean,response text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; ch webos_assets.works_change; p webos_assets.works_project; prior webos_assets.works_decision; total numeric;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    SELECT * INTO ch FROM webos_assets.works_change v WHERE v.id=change_id;
+    SELECT v.* INTO p FROM webos_assets.works_project v JOIN webos_assets.works_milestone m ON m.project=v.id WHERE m.id=ch.milestone;
+    IF NOT FOUND OR who<>p.contractor OR NOT EXISTS(SELECT FROM webos_assets.warranty_parties(p.business,'supplier') a WHERE a->>'id'=who) THEN
+        RAISE EXCEPTION 'Only the appointed contractor can sign this change' USING ERRCODE='WP403'; END IF;
+    SELECT * INTO prior FROM webos_assets.works_decision v WHERE v.change=change_id;
+    IF FOUND THEN
+        IF (prior.request_id,prior.signed_by,prior.accepted,prior.note) IS DISTINCT FROM (nonce,who,approval,response) THEN
+            RAISE EXCEPTION 'This change already has a signed decision' USING ERRCODE='WP409'; END IF;
+        RETURN jsonb_build_object('id',change_id,'accepted',approval);
+    END IF;
+    IF approval IS NULL OR nonce IS NULL OR coalesce(length(btrim(response)),0) NOT BETWEEN 1 AND 400 THEN
+        RAISE EXCEPTION 'Record the contractor decision and reason' USING ERRCODE='WP422'; END IF;
+    SELECT p.contract_minor+coalesce(sum(v.delta_minor),0) INTO total FROM webos_assets.works_change v
+        JOIN webos_assets.works_decision d ON d.change=v.id JOIN webos_assets.works_milestone m ON m.id=v.milestone
+        WHERE m.project=p.id AND d.accepted;
+    IF EXISTS(SELECT FROM webos_assets.works_return r WHERE r.project=p.id) OR approval AND
+        (total+ch.delta_minor NOT BETWEEN 0 AND 9007199254740991 OR EXISTS(SELECT FROM webos_assets.works_progress x
+            WHERE x.milestone=ch.milestone AND (x.active_visit OR x.passed IS TRUE))) THEN
+        RAISE EXCEPTION 'The project, milestone or approved contract amount changed' USING ERRCODE='WP409'; END IF;
+    INSERT INTO webos_assets.works_decision(change,request_id,signed_by,accepted,note) VALUES(change_id,nonce,who,approval,response);
+    RETURN jsonb_build_object('id',change_id,'accepted',approval);
+END $$;
+
+CREATE FUNCTION webos_assets.works_visit_choices(milestone_id uuid,category text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); p webos_assets.works_project; project_id uuid;
+BEGIN
+    SELECT m.project INTO project_id FROM webos_assets.works_milestone m WHERE m.id=milestone_id;
+    p:=webos_assets.works_active(project_id,who);
+    RETURN coalesce((SELECT jsonb_agg(v) FROM webos_field_service.equipment_visit_candidates(p.business) v
+        WHERE (v->>'date')::date>=p.starts AND ((category='work' AND v->>'worker'=p.contractor)
+            OR (category='inspection' AND v->>'worker'<>p.contractor))
+          AND NOT EXISTS(SELECT FROM webos_assets.service_visit a WHERE a.assignment=(v->>'id')::uuid)
+          AND NOT EXISTS(SELECT FROM webos_assets.works_visit a WHERE a.assignment=(v->>'id')::uuid)),'[]');
+END $$;
+
+CREATE FUNCTION webos_assets.works_fleet_options(milestone_id uuid,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); p webos_assets.works_project; project_id uuid; entry record;
+BEGIN
+    SELECT m.project INTO project_id FROM webos_assets.works_milestone m WHERE m.id=milestone_id;
+    p:=webos_assets.works_active(project_id,who);
+    SELECT f.* INTO STRICT entry FROM webos_fleet.scan_project_entry(p.business,NULL,item_id,expected) f;
+    IF EXISTS(SELECT FROM webos_teams.working_copy c WHERE (c.worker,c.item)=(who,item_id)) THEN
+        RAISE EXCEPTION 'Choose the original Fleet project' USING ERRCODE='WP409'; END IF;
+    RETURN coalesce((SELECT jsonb_agg(jsonb_build_object('depot',d.depot,'identity',d.identity,'order',d.attributes->>'orderRef',
+        'destination',d.attributes->>'destination','date',d.attributes->>'plannedDate','delivered',delivery.attributes->>'at',
+        'note',delivery.attributes->>'note') ORDER BY d.depot,d.identity)
+        FROM webos_fleet.fact_delivery_stop d
+        JOIN LATERAL (SELECT e.attributes FROM webos_fleet.fact_delivery_event e
+            WHERE (e.home,e.item,e.depot,e.identity[1:4])=(entry.subject,entry.id,d.depot,d.identity)
+                AND e.since<=entry.ordinal AND (e.until IS NULL OR e.until>entry.ordinal)
+            ORDER BY (e.attributes->>'at')::timestamptz DESC LIMIT 1) delivery ON delivery.attributes->>'kind'='delivered'
+        WHERE (d.home,d.item)=(entry.subject,entry.id) AND d.since<=entry.ordinal AND (d.until IS NULL OR d.until>entry.ordinal)),'[]');
+END $$;
+
+CREATE FUNCTION webos_assets.works_link_haul(nonce uuid,milestone_id uuid,item_id uuid,expected text,site text,stop_id text[],purpose text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; p webos_assets.works_project; project_id uuid; prior webos_assets.works_haul; evidence jsonb; origin bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    SELECT m.project INTO project_id FROM webos_assets.works_milestone m WHERE m.id=milestone_id;
+    p:=webos_assets.works_active(project_id,who);
+    SELECT * INTO prior FROM webos_assets.works_haul h WHERE h.id=nonce;
+    IF FOUND THEN
+        IF (prior.milestone,prior.depot,prior.stop,prior.cause) IS DISTINCT FROM (milestone_id,site,stop_id,purpose)
+            OR NOT EXISTS(SELECT FROM webos_exchange.file_revision f WHERE f.revision=prior.source AND (f.item,f.item::text||'.'||f.ordinal)=(item_id,expected)) THEN
+            RAISE EXCEPTION 'This haul was filed with different details' USING ERRCODE='WP409'; END IF;
+        RETURN jsonb_build_object('id',nonce);
+    END IF;
+    SELECT v INTO evidence FROM jsonb_array_elements(webos_assets.works_fleet_options(milestone_id,item_id,expected)) v
+        WHERE v->>'depot'=site AND v->'identity'=to_jsonb(stop_id);
+    IF evidence IS NULL OR nonce IS NULL OR coalesce(length(btrim(purpose)),0) NOT BETWEEN 1 AND 400 THEN
+        RAISE EXCEPTION 'Choose a delivered Fleet stop and record what it supports' USING ERRCODE='WP422'; END IF;
+    PERFORM webos_teams.bind_app_project(p.business,item_id,expected,'fleet/1-json-1');
+    origin:=webos_exchange.catalog_reference('fleet/1-json-1',who,item_id,expected);
+    IF EXISTS(SELECT FROM webos_assets.works_haul h WHERE (h.milestone,h.source,h.depot,h.stop)=(milestone_id,origin,site,stop_id)) THEN
+        RAISE EXCEPTION 'This Fleet delivery is already linked to the milestone' USING ERRCODE='WP409'; END IF;
+    INSERT INTO webos_assets.works_haul(id,milestone,source,depot,stop,evidence,cause)
+        VALUES(nonce,milestone_id,origin,site,stop_id,evidence,purpose);
+    RETURN jsonb_build_object('id',nonce);
+END $$;
+
+CREATE FUNCTION webos_assets.works_ready(project_id uuid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_assets.works_milestone m WHERE m.project=project_id) AND NOT EXISTS(
+        SELECT FROM webos_assets.works_milestone m JOIN webos_assets.works_progress s ON s.milestone=m.id
+        WHERE m.project=project_id AND (s.passed IS NOT TRUE OR s.pending OR s.active_visit OR m.needs_haul AND NOT EXISTS(
+            SELECT FROM webos_assets.works_haul h WHERE h.milestone=m.id)))
+$$;
+
+-- The native Asset Register must also honor the active closure. The only
+-- accepted return is the event written in the transaction that signs it.
+CREATE FUNCTION webos_assets.works_asset_guard() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE row record; observed record;
+BEGIN
+    FOR row IN SELECT p.id,p.equipment,p.registration,p.closure_reason,f.ordinal AS original,r.stamp,r.note,r.condition,r.project AS returning
+        FROM webos_assets.works_project p JOIN webos_exchange.file_revision f ON f.revision=p.closure
+        LEFT JOIN webos_assets.works_return r ON r.project=p.id
+        WHERE (p.superintendent,p.asset_item)=(NEW.subject,NEW.id) AND r.asset_revision IS NULL LOOP
+        SELECT born.stamp AS registration, prior.stamp AS closed_at, last.kind,last.stamp,last.note,last.condition INTO observed
+        FROM webos_assets.snapshot s JOIN webos_assets.event born ON (born.snapshot,born.asset,born.pos)=(s.snapshot,row.equipment,1)
+        JOIN webos_assets.snapshot closed ON (closed.subject,closed.item,closed.ordinal)=(NEW.subject,NEW.id,row.original)
+        JOIN LATERAL (SELECT e.stamp FROM webos_assets.event e WHERE (e.snapshot,e.asset)=(closed.snapshot,row.equipment)
+            AND e.kind='repair' ORDER BY e.pos DESC LIMIT 1) prior ON true
+        JOIN LATERAL (SELECT e.kind,e.stamp,e.note,e.condition FROM webos_assets.event e WHERE (e.snapshot,e.asset)=(s.snapshot,row.equipment)
+            AND e.kind<>'transfer' ORDER BY e.pos DESC LIMIT 1) last ON true
+        WHERE (s.subject,s.item,s.ordinal)=(NEW.subject,NEW.id,NEW.ordinal);
+        IF NOT FOUND OR observed.registration IS DISTINCT FROM row.registration OR (CASE WHEN row.returning IS NULL THEN
+            (observed.kind,observed.stamp,observed.note) IS DISTINCT FROM ('repair',observed.closed_at,'Public works '||row.id||' · '||row.closure_reason)
+            ELSE (observed.kind,observed.stamp,observed.note,observed.condition) IS DISTINCT FROM
+                ('repaired',row.stamp,'Public works '||row.id||' · '||row.note,row.condition) END) THEN
+            RAISE EXCEPTION 'Record the capital return in Public works after inspections and any required haul' USING ERRCODE='WP409'; END IF;
+    END LOOP;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER zz_works_asset_guard AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='asset-register/1-json-1') EXECUTE FUNCTION webos_assets.works_asset_guard();
+
+CREATE FUNCTION webos_assets.works_return_to_service(project_id uuid,nonce uuid,expected text,condition_text text,reason text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; p webos_assets.works_project; prior webos_assets.works_return; book record; accepted record; stamp text; doc jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    SELECT * INTO p FROM webos_assets.works_project v WHERE v.id=project_id;
+    IF p.id IS NULL OR p.superintendent IS DISTINCT FROM who OR NOT webos_assets.works_manager(p.business,who) THEN
+        RAISE EXCEPTION 'Only the works superintendent can return infrastructure to service' USING ERRCODE='WP403'; END IF;
+    SELECT * INTO prior FROM webos_assets.works_return r WHERE r.project=p.id;
+    IF FOUND THEN
+        IF (prior.request_id,prior.signed_by,prior.condition,prior.note) IS DISTINCT FROM (nonce,who,condition_text,reason) THEN
+            RAISE EXCEPTION 'This infrastructure already has a signed return' USING ERRCODE='WP409'; END IF;
+        RETURN (SELECT jsonb_build_object('id',p.id,'assetRevision',f.item::text||'.'||f.ordinal) FROM webos_exchange.file_revision f
+            WHERE f.revision=prior.asset_revision);
+    END IF;
+    IF NOT webos_assets.works_ready(p.id) THEN
+        RAISE EXCEPTION 'Complete all current inspections and required Fleet deliveries before returning to service' USING ERRCODE='WP409'; END IF;
+    IF nonce IS NULL OR expected IS NULL OR condition_text NOT IN ('Good','Fair') OR coalesce(length(btrim(reason)),0) NOT BETWEEN 1 AND 400 THEN
+        RAISE EXCEPTION 'Record the accepted return condition and reopening note' USING ERRCODE='WP422'; END IF;
+    SELECT * INTO STRICT book FROM webos_assets.open_project(p.asset_item,expected);
+    stamp:=to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"');
+    doc:=webos_assets.works_append_asset(convert_from(book.body,'UTF8')::jsonb,p.equipment,'repaired',stamp,condition_text,
+        'Public works '||p.id||' · '||reason);
+    INSERT INTO webos_assets.works_return(project,request_id,signed_by,condition,note,stamp)
+        VALUES(p.id,nonce,who,condition_text,reason,stamp);
+    SELECT * INTO STRICT accepted FROM webos_assets.save_project(p.asset_item,book.title,expected,convert_to(doc::text,'UTF8'));
+    UPDATE webos_assets.works_return r SET asset_revision=webos_exchange.reference(who,p.asset_item,split_part(accepted.revision,'.',2)::bigint)
+        WHERE r.project=p.id;
+    RETURN jsonb_build_object('id',p.id,'assetRevision',accepted.revision);
+END $$;
+
+CREATE FUNCTION webos_assets.works_assign(milestone_id uuid,visit_id uuid,category text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; p webos_assets.works_project; m webos_assets.works_milestone; linked webos_assets.works_visit; step record; choice jsonb;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4857,hashtext(visit_id::text));
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    SELECT * INTO m FROM webos_assets.works_milestone v WHERE v.id=milestone_id;
+    p:=webos_assets.works_active(m.project,who);
+    SELECT * INTO linked FROM webos_assets.works_visit WHERE assignment=visit_id;
+    IF FOUND THEN
+        IF (linked.milestone,linked.kind) IS DISTINCT FROM (milestone_id,category) THEN
+            RAISE EXCEPTION 'This visit already belongs to other works' USING ERRCODE='WP409'; END IF;
+        RETURN jsonb_build_object('assignment',visit_id);
+    END IF;
+    SELECT * INTO STRICT step FROM webos_assets.works_progress WHERE milestone=milestone_id;
+    IF step.pending OR step.active_visit OR step.passed IS TRUE
+        OR category='work' AND step.work IS NOT NULL AND step.inspection IS NULL
+        OR category='inspection' AND (step.work IS NULL OR step.inspection IS NOT NULL) THEN
+        RAISE EXCEPTION 'Resolve the change, finish the active visit or complete the required work first' USING ERRCODE='WP409'; END IF;
+    SELECT v INTO choice FROM jsonb_array_elements(webos_assets.works_visit_choices(milestone_id,category)) v WHERE v->>'id'=visit_id::text;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose a current Field Service visit for the correct worker' USING ERRCODE='WP409'; END IF;
+    INSERT INTO webos_assets.works_visit(assignment,milestone,terms,kind,worker,scheduled,inspected_work)
+        VALUES(visit_id,milestone_id,step.terms,category,choice->>'worker',(choice->>'date')::date,
+            CASE WHEN category='inspection' THEN step.work END);
+    RETURN jsonb_build_object('assignment',visit_id);
+END $$;
+
+CREATE FUNCTION webos_assets.works_sign(visit_id uuid,nonce uuid,expected text,observations text,outcome boolean) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; v webos_assets.works_visit; p webos_assets.works_project; previous webos_assets.works_result;
+    step record; signed jsonb; accepted_ref bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.actor('replace');
+    SELECT * INTO v FROM webos_assets.works_visit a WHERE (a.assignment,a.worker)=(visit_id,who);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Only the assigned crew member can sign this visit' USING ERRCODE='WP403'; END IF;
+    SELECT a.* INTO STRICT p FROM webos_assets.works_project a JOIN webos_assets.works_milestone m ON m.project=a.id WHERE m.id=v.milestone;
+    SELECT * INTO previous FROM webos_assets.works_result r WHERE r.visit=visit_id;
+    IF FOUND THEN
+        IF (previous.request_id,previous.request_revision,previous.note,previous.passed) IS DISTINCT FROM (nonce,expected,observations,outcome) THEN
+            RAISE EXCEPTION 'This visit already has different signed findings' USING ERRCODE='WP409'; END IF;
+        RETURN (SELECT jsonb_build_object('assignment',visit_id,'revision',f.item::text||'.'||f.ordinal)
+            FROM webos_exchange.file_revision f WHERE f.revision=previous.revision);
+    END IF;
+    SELECT * INTO STRICT step FROM webos_assets.works_progress WHERE milestone=v.milestone;
+    IF EXISTS(SELECT FROM webos_assets.works_return x WHERE x.project=p.id) OR step.pending OR step.terms IS DISTINCT FROM v.terms
+        OR (v.kind='inspection' AND v.inspected_work IS DISTINCT FROM step.work) THEN
+        RAISE EXCEPTION 'The project, approved scope or work receipt changed' USING ERRCODE='WP409'; END IF;
+    IF nonce IS NULL OR expected IS NULL OR coalesce(length(btrim(observations)),0) NOT BETWEEN 1 AND 1000
+        OR (v.kind='inspection') IS DISTINCT FROM (outcome IS NOT NULL)
+        OR v.scheduled>(clock_timestamp() AT TIME ZONE 'UTC')::date THEN
+        RAISE EXCEPTION 'Record the visit findings and the inspection decision when required' USING ERRCODE='WP422'; END IF;
+    signed:=webos_field_service.complete_visit(p.business,visit_id,nonce,expected);
+    SELECT r.accepted INTO STRICT accepted_ref FROM webos_field_service.visit_receipt r JOIN webos_exchange.file_revision f ON f.revision=r.accepted
+        WHERE (r.assignment,r.request_id)=(visit_id,nonce) AND f.item::text||'.'||f.ordinal=signed->>'acceptedRevision';
+    INSERT INTO webos_assets.works_result(visit,request_id,request_revision,revision,note,passed)
+        VALUES(visit_id,nonce,expected,accepted_ref,observations,outcome);
+    RETURN jsonb_build_object('assignment',visit_id,'revision',signed->>'acceptedRevision');
+END $$;
+
+CREATE FUNCTION webos_assets.works_role(p webos_assets.works_project,who text) RETURNS text
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT CASE WHEN p.superintendent=who AND webos_assets.works_manager(p.business,who) THEN 'superintendent'
+        WHEN p.contractor=who AND EXISTS(SELECT FROM webos_assets.warranty_parties(p.business,'supplier') a WHERE a->>'id'=who)
+        THEN 'contractor' END
+$$;
+
+CREATE FUNCTION webos_assets.works_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read');
+BEGIN
+    RETURN jsonb_build_object('towns',coalesce((SELECT jsonb_agg(jsonb_build_object('id',t.id,'name',t.name) ORDER BY t.name)
+        FROM webos_business.workspace w JOIN webos_teams.business t ON t.id=w.business WHERE webos_assets.works_manager(t.id,who)),'[]'),
+        'projects',coalesce((SELECT jsonb_agg(jsonb_build_object('id',p.id,'title',p.title,'town',b.name,'returned',r.asset_revision IS NOT NULL)
+            ORDER BY p.created_at DESC) FROM webos_assets.works_project p JOIN webos_teams.business b ON b.id=p.business
+            LEFT JOIN webos_assets.works_return r ON r.project=p.id WHERE webos_assets.works_role(p,who) IS NOT NULL),'[]'));
+END $$;
+
+CREATE FUNCTION webos_assets.works_open(project_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); p webos_assets.works_project; participant text;
+BEGIN
+    SELECT * INTO p FROM webos_assets.works_project v WHERE v.id=project_id;
+    participant:=webos_assets.works_role(p,who);
+    IF participant IS NULL THEN RAISE EXCEPTION 'This public works project is unavailable to your account' USING ERRCODE='WP403'; END IF;
+    RETURN jsonb_build_object('id',p.id,'title',p.title,'role',participant,'contractor',webos_business.wallet_name(p.contractor),
+        'asset',e.name,'location',e.location,'assetItem',p.asset_item,'closureReason',p.closure_reason,
+        'closedRevision',closed.item::text||'.'||closed.ordinal,'agreement',contract.title,'agreementRevision',source.item::text||'.'||source.ordinal,
+        'currency',p.currency,'contractMinor',p.contract_minor::text,'starts',p.starts,'ends',p.ends,
+        'assetRevision',CASE WHEN participant='superintendent' THEN (SELECT f.id::text||'.'||f.ordinal FROM webos_files.current_app_project f
+            WHERE (f.subject,f.id,f.codec)=(p.superintendent,p.asset_item,'asset-register/1-json-1')) END,
+        'ready',webos_assets.works_ready(p.id),'return',CASE WHEN r.project IS NOT NULL THEN jsonb_build_object('revision',returned.item::text||'.'||returned.ordinal,
+            'by',webos_business.wallet_name(r.signed_by),'at',r.signed_at,'note',r.note,'condition',r.condition) END,
+        'milestones',coalesce((SELECT jsonb_agg(jsonb_build_object('id',m.id,'title',m.title,'originalScope',m.scope,'originalDue',m.due,
+            'originalMinor',m.original_minor::text,'scope',s.scope,'due',s.due,'amount',s.amount::text,'needsHaul',m.needs_haul,'pending',s.pending,
+            'activeVisit',s.active_visit,'work',s.work,'inspection',s.inspection,'passed',s.passed,
+            'changes',coalesce(ch.items,'[]'),'visits',coalesce(v.items,'[]'),'hauls',coalesce(h.items,'[]')) ORDER BY m.sequence)
+          FROM webos_assets.works_milestone m JOIN webos_assets.works_progress s ON s.milestone=m.id
+          LEFT JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object('id',c.id,'scope',c.scope,'reason',c.reason,'due',c.due,'delta',c.delta_minor::text,
+            'proposer',webos_business.wallet_name(c.proposed_by),'proposed',c.proposed_at,'accepted',d.accepted,'decision',d.note,
+            'signer',webos_business.wallet_name(d.signed_by),'signed',d.signed_at) ORDER BY c.proposed_at,c.id) AS items
+            FROM webos_assets.works_change c LEFT JOIN webos_assets.works_decision d ON d.change=c.id WHERE c.milestone=m.id) ch ON true
+          LEFT JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object('id',w.assignment,'kind',w.kind,'terms',w.terms,'date',w.scheduled,
+            'worker',webos_business.wallet_name(w.worker),'inspected',w.inspected_work,'revision',f.item::text||'.'||f.ordinal,
+            'note',result.note,'passed',result.passed,'signed',result.signed_at,
+            'active',a.revoked_at IS NULL AND a.expires_at>clock_timestamp()) ORDER BY coalesce(result.signed_at,a.assigned_at),w.assignment) AS items
+            FROM webos_assets.works_visit w JOIN webos_field_service.visit_assignment a ON a.id=w.assignment
+            LEFT JOIN webos_assets.works_result result ON result.visit=w.assignment LEFT JOIN webos_exchange.file_revision f ON f.revision=result.revision
+            WHERE w.milestone=m.id) v ON true
+          LEFT JOIN LATERAL (SELECT jsonb_agg(link.evidence||jsonb_build_object('purpose',link.cause,'revision',f.item::text||'.'||f.ordinal)
+            ORDER BY link.linked_at,link.id) AS items FROM webos_assets.works_haul link
+            JOIN webos_exchange.file_revision f ON f.revision=link.source WHERE link.milestone=m.id) h ON true
+          WHERE m.project=p.id),'[]'))
+    FROM webos_exchange.file_revision closed
+    JOIN LATERAL webos_assets.service_equipment(closed.owner_subject,closed.item,closed.ordinal) e ON e.equipment=p.equipment
+    JOIN webos_exchange.file_revision source ON source.revision=p.contract_revision
+    JOIN webos_contracts.book b ON (b.owner_subject,b.item,b.ordinal)=(source.owner_subject,source.item,source.ordinal)
+    JOIN webos_contracts.contract contract ON (contract.book,contract.id)=(b.book,p.contract)
+    LEFT JOIN webos_assets.works_return r ON r.project=p.id
+    LEFT JOIN webos_exchange.file_revision returned ON returned.revision=r.asset_revision
+    WHERE closed.revision=p.closure;
+END $$;
+
+CREATE FUNCTION webos_assets.works_reader_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('read');
+BEGIN
+    RETURN coalesce((SELECT jsonb_agg(jsonb_build_object('assignment',v.assignment,'kind',v.kind,'title',p.title,'milestone',m.title,
+        'date',v.scheduled,'revision',f->>'revision','acceptedRevision',f->>'acceptedRevision') ORDER BY v.scheduled,m.title,v.assignment)
+        FROM webos_assets.works_visit v JOIN webos_assets.works_milestone m ON m.id=v.milestone JOIN webos_assets.works_project p ON p.id=m.project
+        JOIN LATERAL jsonb_array_elements(webos_field_service.my_visits()) f ON f->>'assignment'=v.assignment::text
+        WHERE v.worker=who),'[]');
+END $$;
+
+CREATE FUNCTION webos_assets.works_reader_open(visit_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE task jsonb;
+BEGIN
+    SELECT x INTO task FROM jsonb_array_elements(webos_assets.works_reader_list()) x WHERE x->>'assignment'=visit_id::text;
+    IF NOT FOUND THEN RAISE EXCEPTION 'This public works visit is unavailable to your account' USING ERRCODE='WP403'; END IF;
+    RETURN task||jsonb_build_object('scope',coalesce(c.scope,m.scope),'due',coalesce(c.due,m.due),'workNote',work.note,
+        'location',e.location,'equipment',e.name,'passed',record.passed,'note',record.note,'signed',record.signed_at)
+    FROM webos_assets.works_visit v JOIN webos_assets.works_milestone m ON m.id=v.milestone JOIN webos_assets.works_project p ON p.id=m.project
+    JOIN webos_exchange.file_revision closed ON closed.revision=p.closure
+    JOIN LATERAL webos_assets.service_equipment(closed.owner_subject,closed.item,closed.ordinal) e ON e.equipment=p.equipment
+    LEFT JOIN webos_assets.works_change c ON c.id=v.terms LEFT JOIN webos_assets.works_result work ON work.visit=v.inspected_work
+    LEFT JOIN webos_assets.works_result record ON record.visit=v.assignment
+    WHERE v.assignment=visit_id;
+END $$;
+
+REVOKE ALL ON FUNCTION webos_assets.works_manager(uuid,text),webos_assets.works_active(uuid,text),webos_assets.works_role(webos_assets.works_project,text),
+    webos_assets.works_choices(uuid,uuid,text,uuid,text),webos_assets.works_append_asset(jsonb,text,text,text,text,text),
+    webos_assets.works_start(uuid,uuid,uuid,text,text,uuid,text,text,text,text,text),webos_assets.works_add_milestone(uuid,uuid,text,text,date,bigint,boolean),
+    webos_assets.works_propose(uuid,uuid,text,text,date,bigint),webos_assets.works_decide(uuid,uuid,boolean,text),
+    webos_assets.works_visit_choices(uuid,text),webos_assets.works_assign(uuid,uuid,text),webos_assets.works_sign(uuid,uuid,text,text,boolean),
+    webos_assets.works_fleet_options(uuid,uuid,text),webos_assets.works_link_haul(uuid,uuid,uuid,text,text,text[],text),webos_assets.works_ready(uuid),
+    webos_assets.works_asset_guard(),webos_assets.works_return_to_service(uuid,uuid,text,text,text),webos_assets.works_list(),webos_assets.works_open(uuid),
+    webos_assets.works_reader_list(),webos_assets.works_reader_open(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_assets.works_choices(uuid,uuid,text,uuid,text),webos_assets.works_start(uuid,uuid,uuid,text,text,uuid,text,text,text,text,text),
+    webos_assets.works_add_milestone(uuid,uuid,text,text,date,bigint,boolean),webos_assets.works_propose(uuid,uuid,text,text,date,bigint),
+    webos_assets.works_decide(uuid,uuid,boolean,text),webos_assets.works_visit_choices(uuid,text),webos_assets.works_assign(uuid,uuid,text),
+    webos_assets.works_sign(uuid,uuid,text,text,boolean),webos_assets.works_fleet_options(uuid,uuid,text),
+    webos_assets.works_link_haul(uuid,uuid,uuid,text,text,text[],text),webos_assets.works_return_to_service(uuid,uuid,text,text,text),
+    webos_assets.works_list(),webos_assets.works_open(uuid),webos_assets.works_reader_list(),webos_assets.works_reader_open(uuid) TO :"files_role";
+
+COMMIT;

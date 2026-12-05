@@ -59,6 +59,23 @@ UTILITY_FIELDS = {
 UTILITY_READS = ('utility-list','utility-reader-list','utility-options','utility-visit-options','utility-reader-open','utility-open')
 UTILITY_ERRORS = {'WM403': web.HTTPForbidden, 'WM409': web.HTTPConflict, 'WM422': web.HTTPUnprocessableEntity}
 UTILITY_TEXT = {'equipment':128,'address':300,'unit':24,'currency':3,'basis':400,'note':400}
+WORKS_FIELDS = {
+    'works-list': (), 'works-open': ('project',),
+    'works-choices': ('town','assetProject','revision','contractBook','contractRevision'),
+    'works-start': ('target','town','assetProject','revision','equipment','contractBook','contractRevision','agreement','contractor','title','reason'),
+    'works-add-milestone': ('target','project','title','scope','due','allocation','needsHaul'),
+    'works-propose': ('target','milestone','scope','reason','due','delta'),
+    'works-decide': ('change','target','approved','note'),
+    'works-visit-choices': ('milestone','kind'), 'works-assign': ('milestone','assignment','kind'),
+    'works-reader-list': (), 'works-reader-open': ('assignment',),
+    'works-sign': ('assignment','target','revision','findings','passed'),
+    'works-fleet-options': ('milestone','fleetProject','revision'),
+    'works-link-haul': ('target','milestone','fleetProject','revision','depot','stop','reason'),
+    'works-return-to-service': ('project','target','revision','condition','note'),
+}
+WORKS_READS = ('works-list','works-open','works-choices','works-visit-choices','works-reader-list','works-reader-open','works-fleet-options')
+WORKS_ERRORS = {'WP403':web.HTTPForbidden,'WP409':web.HTTPConflict,'WP422':web.HTTPUnprocessableEntity}
+WORKS_TEXT = {'equipment':128,'agreement':64,'title':160,'reason':400,'scope':1000,'note':400,'findings':1000}
 
 
 def identifier(value):
@@ -124,6 +141,58 @@ def utility_request(store, principal, request):
     return result
 
 
+def works_value(request, field):
+    value = request[field]
+    if field in ('target','town','assetProject','contractBook','fleetProject','project','milestone','change','assignment'):
+        return UUID(identifier(value))
+    if field in ('revision','contractRevision'):
+        selected = request.get('contractBook') if field == 'contractRevision' else request.get('assetProject',request.get('fleetProject'))
+        revision = accepted_revision(value)
+        if selected is not None and revision.partition('.')[0] != selected:
+            raise Denied('Choose an accepted project revision')
+        return revision
+    if field == 'contractor' and isinstance(value,str) and value.startswith('user:'):
+        return 'user:' + identifier(value[5:])
+    if field == 'due':
+        return calendar_day(value)
+    if field in ('allocation','delta'):
+        limit = 9_007_199_254_740_991
+        return integer(value,0 if field == 'allocation' else -limit,limit)
+    if field in ('needsHaul','approved','passed') and (type(value) is bool or field == 'passed' and value is None):
+        return value
+    if (field == 'kind' and value in ('work','inspection')) or (field == 'condition' and value in ('Good','Fair')):
+        return value
+    # Fleet represents its default depot with an empty key. Preserve the
+    # stored depot and stop keys exactly when resolving the delivery receipt.
+    if field == 'depot' and isinstance(value,str) and len(value) <= 400 and '\x00' not in value:
+        return value
+    if field == 'stop' and isinstance(value,list) and len(value) == 4 and all(
+            isinstance(part,str) and 0 < len(part) <= 400 and '\x00' not in part for part in value):
+        return value
+    if field in WORKS_TEXT:
+        return field_text(value,WORKS_TEXT[field])
+    raise Denied('Check the public works form')
+
+
+def works_request(store, principal, request):
+    operation = request['operation']
+    fields = WORKS_FIELDS[operation]
+    exact(request, ('resource','operation',*fields))
+    args = tuple(works_value(request,field) for field in fields)
+    command = operation.replace('-', '_')
+    parameters = ','.join('%s' for _ in fields)
+    transaction = store.tree if operation in WORKS_READS else store.mutation
+    try:
+        with transaction(principal) as db:
+            result, = db.execute(f'SELECT webos_assets.{command}({parameters})',args).fetchone()
+    except psycopg.Error as error:
+        public = WORKS_ERRORS.get(error.sqlstate)
+        if public is None:
+            raise
+        raise public(text=error.diag.message_primary) from error
+    return result
+
+
 def project_receipt(row):
     item,title,revision,digest,size = row[:5]
     return {'id':str(item),'title':title,'acceptedRevision':revision,'sha256':digest,'bytes':size}
@@ -157,8 +226,13 @@ def project_request(store, principal, request):
         data = base64.b64decode(encoded,validate=True)
     except ValueError:
         raise Denied('Invalid Asset Register project encoding') from None
-    with store.mutation(principal) as db:
-        row = db.execute('SELECT * FROM webos_assets.save_project(%s,%s,%s,%s)',(project,title,expected,data)).fetchone()
+    try:
+        with store.mutation(principal) as db:
+            row = db.execute('SELECT * FROM webos_assets.save_project(%s,%s,%s,%s)',(project,title,expected,data)).fetchone()
+    except psycopg.Error as error:
+        if error.sqlstate == 'WP409':
+            raise web.HTTPConflict(text=error.diag.message_primary) from error
+        raise
     return project_receipt(row)
 
 
@@ -304,6 +378,8 @@ def dispatch(store, principal, request):
         return warranty_request(store, principal, request)
     if op in UTILITY_FIELDS:
         return utility_request(store, principal, request)
+    if op in WORKS_FIELDS:
+        return works_request(store, principal, request)
     if op in TEAM_FIELDS or op in TEAM_CATALOG_FIELDS:
         return dispatch_project(store, principal, request, app='asset-register', catalog_projects=True)
     raise Denied('Unknown Asset Register command')
