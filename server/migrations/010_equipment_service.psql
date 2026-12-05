@@ -69,10 +69,12 @@ $$;
 
 CREATE FUNCTION webos_assets.service_options(item_id uuid,expected text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
-DECLARE who text:=webos_teams.actor('read'); origin bigint; edition bigint;
+DECLARE who text:=webos_files.require_app_project('asset-register/1-json-1','read'); edition bigint;
 BEGIN
-    origin:=webos_exchange.catalog_reference('asset-register/1-json-1',who,item_id,expected);
-    SELECT f.ordinal INTO STRICT edition FROM webos_exchange.file_revision f WHERE f.revision=origin;
+    SELECT f.ordinal INTO edition FROM webos_files.current_app_project f
+    WHERE (f.subject,f.id,f.codec)=(who,item_id,'asset-register/1-json-1');
+    IF NOT FOUND OR expected IS DISTINCT FROM item_id::text||'.'||edition THEN
+        RAISE EXCEPTION 'Open the latest accepted Asset Register project' USING ERRCODE='WF409'; END IF;
     RETURN jsonb_build_object(
         'teams',coalesce((SELECT jsonb_agg(jsonb_build_object('id',b.id,'name',b.name))
             FROM webos_teams.my_businesses() b WHERE b.role='manager'),'[]'),
