@@ -3,7 +3,11 @@ import base64
 import json
 import re
 from datetime import date
+from decimal import Decimal
 from uuid import UUID
+
+from aiohttp import web
+import psycopg
 
 from webos_storage.policy import Denied, exact, integer
 from webos_storage.team_projects import TEAM_CATALOG_FIELDS, TEAM_FIELDS, dispatch_project
@@ -42,6 +46,19 @@ WARRANTY_FIELDS = {
     'warranty-invoice-options': ('case','project','revision'),
     'warranty-make-invoice': ('case','project','revision','client'),
 }
+UTILITY_FIELDS = {
+    'utility-list': (), 'utility-reader-list': (),
+    'utility-options': ('town','project','revision'),
+    'utility-register': ('target','town','project','revision','equipment','customer','address','unit','currency'),
+    'utility-period': ('target','meter','starts','ends','opening','tariff','basis'),
+    'utility-estimate': ('target','cycle','index','note'),
+    'utility-visit-options': ('cycle',), 'utility-assign-visit': ('cycle','assignment'),
+    'utility-reader-open': ('assignment',), 'utility-sign': ('target','cycle','assignment','revision','index','note'),
+    'utility-bill': ('reading','project','revision','due'), 'utility-open': ('target',),
+}
+UTILITY_READS = ('utility-list','utility-reader-list','utility-options','utility-visit-options','utility-reader-open','utility-open')
+UTILITY_ERRORS = {'WM403': web.HTTPForbidden, 'WM409': web.HTTPConflict, 'WM422': web.HTTPUnprocessableEntity}
+UTILITY_TEXT = {'equipment':128,'address':300,'unit':24,'currency':3,'basis':400,'note':400}
 
 
 def identifier(value):
@@ -52,6 +69,59 @@ def identifier(value):
         except ValueError:
             pass
     raise Denied('Expected a WebOS identifier')
+
+
+def utility_value(request, field):
+    value = request[field]
+    if field in ('town','target','project','meter','cycle','assignment','reading'):
+        return UUID(identifier(value))
+    if field == 'customer':
+        if not isinstance(value, str) or not value.startswith('user:'):
+            raise Denied('Choose a utility customer account')
+        return 'user:' + identifier(value[5:])
+    if field == 'revision':
+        if not isinstance(value, str):
+            raise Denied('Expected an accepted project revision')
+        item, dot, ordinal = value.partition('.')
+        identifier(item)
+        if not dot or not re.fullmatch(r'[1-9][0-9]{0,18}', ordinal) or request.get('project', item) != item:
+            raise Denied('Expected an accepted project revision')
+        return value
+    if field in ('starts','ends','due'):
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value):
+            raise Denied('Choose a valid reading or billing date')
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            raise Denied('Choose a valid reading or billing date') from None
+    if field in ('opening','index'):
+        if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,13}(?:\.[0-9]{1,3})?', value):
+            raise Denied('Enter a meter index with up to three decimal places')
+        return Decimal(value)
+    if field == 'tariff':
+        return integer(value, 1, 10_000_000)
+    if not isinstance(value, str) or value.strip() != value or not 0 < len(value) <= UTILITY_TEXT[field]:
+        raise Denied('Check the utility service form')
+    return value
+
+
+def utility_request(store, principal, request):
+    operation = request['operation']
+    fields = UTILITY_FIELDS[operation]
+    exact(request, ('resource','operation',*fields))
+    args = tuple(utility_value(request, field) for field in fields)
+    command = operation.replace('-', '_')
+    parameters = ','.join('%s' for _ in fields)
+    transaction = store.tree if operation in UTILITY_READS else store.mutation
+    try:
+        with transaction(principal) as db:
+            result, = db.execute(f'SELECT webos_assets.{command}({parameters})', args).fetchone()
+    except psycopg.Error as error:
+        public = UTILITY_ERRORS.get(error.sqlstate)
+        if public is None:
+            raise
+        raise public(text=error.diag.message_primary) from error
+    return result
 
 
 def project_receipt(row):
@@ -232,6 +302,8 @@ def dispatch(store, principal, request):
         return service_request(store, principal, request)
     if op in WARRANTY_FIELDS:
         return warranty_request(store, principal, request)
+    if op in UTILITY_FIELDS:
+        return utility_request(store, principal, request)
     if op in TEAM_FIELDS or op in TEAM_CATALOG_FIELDS:
         return dispatch_project(store, principal, request, app='asset-register', catalog_projects=True)
     raise Denied('Unknown Asset Register command')

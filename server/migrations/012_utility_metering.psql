@@ -1,0 +1,549 @@
+BEGIN;
+
+CREATE TABLE webos_assets.utility_meter (
+    id uuid PRIMARY KEY,
+    business uuid NOT NULL REFERENCES webos_business.workspace,
+    custodian text NOT NULL REFERENCES webos_identity.subject,
+    customer text NOT NULL REFERENCES webos_identity.subject,
+    source_item uuid NOT NULL,
+    equipment text NOT NULL,
+    registration text NOT NULL,
+    original bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    serial text NOT NULL,
+    address text NOT NULL,
+    unit text NOT NULL,
+    currency text NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+    UNIQUE(custodian,source_item,equipment,registration)
+);
+CREATE TABLE webos_assets.utility_cycle (
+    id uuid PRIMARY KEY,
+    meter uuid NOT NULL REFERENCES webos_assets.utility_meter,
+    starts date NOT NULL,
+    ends date NOT NULL CHECK (ends>starts),
+    opening numeric(16,3) NOT NULL CHECK (opening>=0),
+    tariff_minor bigint NOT NULL CHECK (tariff_minor BETWEEN 1 AND 10000000),
+    tariff_basis text NOT NULL,
+    clerk text NOT NULL REFERENCES webos_identity.subject,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE(meter,starts)
+);
+CREATE TABLE webos_assets.utility_visit (
+    assignment uuid PRIMARY KEY REFERENCES webos_field_service.visit_assignment,
+    cycle uuid NOT NULL REFERENCES webos_assets.utility_cycle,
+    worker text NOT NULL REFERENCES webos_identity.subject,
+    scheduled date NOT NULL,
+    superseded_at timestamptz
+);
+CREATE UNIQUE INDEX active_utility_visit ON webos_assets.utility_visit(cycle) WHERE superseded_at IS NULL;
+CREATE TABLE webos_assets.utility_reading (
+    id uuid PRIMARY KEY,
+    cycle uuid NOT NULL REFERENCES webos_assets.utility_cycle,
+    kind text NOT NULL CHECK (kind IN ('estimate','actual')),
+    observed date NOT NULL,
+    reading numeric(16,3) NOT NULL CHECK (reading>=0),
+    note text NOT NULL,
+    signer text NOT NULL REFERENCES webos_identity.subject,
+    assignment uuid UNIQUE REFERENCES webos_assets.utility_visit,
+    field_revision bigint UNIQUE REFERENCES webos_exchange.file_revision,
+    request_revision text,
+    signed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE(cycle,kind),
+    CHECK ((kind='actual' AND num_nonnulls(assignment,field_revision,request_revision)=3)
+        OR (kind='estimate' AND num_nonnulls(assignment,field_revision,request_revision)=0))
+);
+CREATE TABLE webos_assets.utility_invoice (
+    reading uuid PRIMARY KEY REFERENCES webos_assets.utility_reading,
+    clerk text NOT NULL REFERENCES webos_identity.subject,
+    item uuid NOT NULL,
+    invoice text NOT NULL,
+    client text NOT NULL,
+    number text NOT NULL,
+    draft bigint NOT NULL REFERENCES webos_exchange.file_revision,
+    issued bigint REFERENCES webos_exchange.file_revision,
+    voided bigint REFERENCES webos_exchange.file_revision,
+    UNIQUE(clerk,item,invoice)
+);
+
+CREATE INDEX utility_readings_by_customer ON webos_assets.utility_meter(customer);
+CREATE INDEX utility_meters_by_business ON webos_assets.utility_meter(business);
+CREATE INDEX utility_visits_by_reader ON webos_assets.utility_visit(worker,cycle);
+ALTER TABLE webos_assets.utility_meter ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_assets.utility_cycle ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_assets.utility_visit ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_assets.utility_reading ENABLE ROW LEVEL SECURITY;
+ALTER TABLE webos_assets.utility_invoice ENABLE ROW LEVEL SECURITY;
+
+CREATE FUNCTION webos_assets.utility_staff(team uuid,who text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(webos_business.owns(team,who) OR webos_business.allowed(team,team,who,'manage'),false)
+$$;
+
+CREATE FUNCTION webos_assets.utility_options(team uuid,item_id uuid,expected text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.require_app_project('asset-register/1-json-1','read'); edition bigint;
+BEGIN
+    IF NOT webos_assets.utility_staff(team,who) THEN
+        RAISE EXCEPTION 'Utility clerk appointment required' USING ERRCODE='WM403'; END IF;
+    SELECT f.ordinal INTO edition FROM webos_files.current_app_project f
+        WHERE (f.subject,f.id,f.codec)=(who,item_id,'asset-register/1-json-1');
+    IF NOT FOUND OR expected IS DISTINCT FROM item_id::text||'.'||edition THEN
+        RAISE EXCEPTION 'Open the currently saved Asset Register project' USING ERRCODE='WM409'; END IF;
+    IF EXISTS(SELECT FROM webos_teams.working_copy v WHERE (v.worker,v.item)=(who,item_id))
+        OR EXISTS(SELECT FROM webos_teams.project v WHERE (v.owner_subject,v.item)=(who,item_id) AND v.business<>team) THEN
+        RAISE EXCEPTION 'Use an original register belonging to this utility' USING ERRCODE='WM409'; END IF;
+    RETURN jsonb_build_object('equipment',coalesce((SELECT jsonb_agg(jsonb_build_object('id',e.equipment,'name',e.name,
+        'serial',e.serial,'address',e.location) ORDER BY e.name,e.serial,e.equipment)
+        FROM webos_assets.service_equipment(who,item_id,edition) e
+        WHERE e.state NOT IN ('retire','loss','follow-up','replace') AND coalesce(length(btrim(e.serial)),0)>0
+        AND NOT EXISTS(SELECT FROM webos_assets.utility_meter m WHERE (m.custodian,m.source_item,m.equipment,m.registration)=
+            (who,item_id,e.equipment,e.registration))),'[]'),
+        'customers',coalesce((SELECT jsonb_agg(jsonb_build_object('id',a.subject,'name',a.username) ORDER BY a.username)
+        FROM webos_identity.account a WHERE NOT a.disabled AND EXISTS(SELECT FROM webos_business.affiliation f
+            WHERE (f.business,f.person)=(team,a.subject) AND f.relationship IN ('customer','resident') AND f.until_at IS NULL)),'[]'));
+END $$;
+
+CREATE FUNCTION webos_assets.utility_register(target uuid,team uuid,item_id uuid,expected text,equip text,
+    person text,service_address text,units text,denomination text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; m webos_assets.utility_meter; choices jsonb; origin bigint; edition bigint; asset record;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    IF NOT webos_assets.utility_staff(team,who) THEN
+        RAISE EXCEPTION 'Utility clerk appointment required' USING ERRCODE='WM403'; END IF;
+    SELECT * INTO m FROM webos_assets.utility_meter WHERE id=target;
+    IF FOUND THEN
+        IF (m.business,m.custodian,m.source_item,m.equipment,m.customer,m.address,m.unit,m.currency) IS DISTINCT FROM
+            (team,who,item_id,equip,person,service_address,units,denomination)
+            OR NOT EXISTS(SELECT FROM webos_exchange.file_revision f WHERE f.revision=m.original AND f.item::text||'.'||f.ordinal=expected)
+        THEN RAISE EXCEPTION 'Meter registration already exists with different details' USING ERRCODE='WM409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    choices:=webos_assets.utility_options(team,item_id,expected);
+    IF target IS NULL OR NOT EXISTS(SELECT FROM jsonb_array_elements(choices->'equipment') x WHERE x->>'id'=equip)
+        OR NOT EXISTS(SELECT FROM jsonb_array_elements(choices->'customers') x WHERE x->>'id'=person)
+        OR coalesce(length(btrim(service_address)),0) NOT BETWEEN 1 AND 300 OR coalesce(length(btrim(units)),0) NOT BETWEEN 1 AND 24
+        OR coalesce(denomination,'') !~ '^[A-Z]{3}$' THEN
+        RAISE EXCEPTION 'Choose an active serialized meter, registered customer, service address, unit and currency' USING ERRCODE='WM422'; END IF;
+    PERFORM webos_teams.bind_app_project(team,item_id,expected,'asset-register/1-json-1');
+    origin:=webos_exchange.catalog_reference('asset-register/1-json-1',who,item_id,expected);
+    SELECT f.ordinal INTO STRICT edition FROM webos_exchange.file_revision f WHERE f.revision=origin;
+    SELECT * INTO STRICT asset FROM webos_assets.service_equipment(who,item_id,edition) e WHERE e.equipment=equip;
+    INSERT INTO webos_assets.utility_meter(id,business,custodian,customer,source_item,equipment,registration,original,serial,address,unit,currency)
+    VALUES(target,team,who,person,item_id,equip,asset.registration,origin,asset.serial,service_address,units,denomination);
+    RETURN jsonb_build_object('id',target);
+END $$;
+
+CREATE FUNCTION webos_assets.utility_active(m webos_assets.utility_meter) RETURNS boolean
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT EXISTS(SELECT FROM webos_files.current_app_project f
+        CROSS JOIN LATERAL webos_assets.service_equipment(f.subject,f.id,f.ordinal) e
+        JOIN webos_exchange.file_revision original ON original.revision=m.original
+        CROSS JOIN LATERAL webos_assets.service_equipment(original.owner_subject,original.item,original.ordinal) installed
+        WHERE (f.subject,f.id,f.codec)=(m.custodian,m.source_item,'asset-register/1-json-1')
+            AND (e.equipment,e.serial,e.registration)=(m.equipment,m.serial,m.registration)
+            AND installed.equipment=m.equipment AND (e.location,e.site) IS NOT DISTINCT FROM (installed.location,installed.site)
+            AND e.state NOT IN ('retire','loss','follow-up','replace'))
+$$;
+
+CREATE FUNCTION webos_assets.utility_period(target uuid,meter_id uuid,first_day date,last_day date,baseline numeric,
+    tariff bigint,description text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; m webos_assets.utility_meter; p webos_assets.utility_cycle; earlier uuid; last_read webos_assets.utility_reading;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    SELECT * INTO m FROM webos_assets.utility_meter WHERE id=meter_id;
+    IF NOT FOUND OR NOT webos_assets.utility_staff(m.business,who) THEN
+        RAISE EXCEPTION 'Utility clerk appointment required' USING ERRCODE='WM403'; END IF;
+    SELECT * INTO p FROM webos_assets.utility_cycle WHERE id=target;
+    IF FOUND THEN
+        IF (p.meter,p.starts,p.ends,p.opening,p.tariff_minor,p.tariff_basis,p.clerk) IS DISTINCT FROM
+            (meter_id,first_day,last_day,baseline,tariff,description,who) THEN
+            RAISE EXCEPTION 'The reading period already has different billing details' USING ERRCODE='WM409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    IF NOT webos_assets.utility_active(m) THEN
+        RAISE EXCEPTION 'The meter is inactive or its registered location changed' USING ERRCODE='WM409'; END IF;
+    IF target IS NULL OR first_day IS NULL OR last_day IS NULL OR last_day<=first_day OR baseline IS NULL
+        OR baseline<0 OR baseline>1000000000000 OR baseline<>round(baseline,3) OR tariff IS NULL OR tariff NOT BETWEEN 1 AND 10000000
+        OR coalesce(length(btrim(description)),0) NOT BETWEEN 1 AND 400 THEN
+        RAISE EXCEPTION 'Choose a reading period, opening index and positive tariff with a reason' USING ERRCODE='WM422'; END IF;
+    SELECT c.id INTO earlier FROM webos_assets.utility_cycle c WHERE c.meter=meter_id ORDER BY c.starts DESC LIMIT 1;
+    IF FOUND THEN
+        SELECT * INTO last_read FROM webos_assets.utility_reading v WHERE (v.cycle,v.kind)=(earlier,'actual');
+        IF NOT FOUND OR (first_day,baseline) IS DISTINCT FROM (last_read.observed,last_read.reading) THEN
+            RAISE EXCEPTION 'Continue from the previous field reading date and index' USING ERRCODE='WM409'; END IF;
+    END IF;
+    INSERT INTO webos_assets.utility_cycle(id,meter,starts,ends,opening,tariff_minor,tariff_basis,clerk)
+    VALUES(target,meter_id,first_day,last_day,baseline,tariff,description,who);
+    RETURN jsonb_build_object('id',target);
+END $$;
+
+CREATE FUNCTION webos_assets.utility_clerk(cycle_id uuid,who text) RETURNS webos_assets.utility_cycle
+LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+DECLARE c webos_assets.utility_cycle;
+BEGIN
+    SELECT a.* INTO c FROM webos_assets.utility_cycle a JOIN webos_assets.utility_meter m ON m.id=a.meter
+        WHERE a.id=cycle_id AND webos_assets.utility_staff(m.business,who);
+    IF NOT FOUND THEN RAISE EXCEPTION 'Utility clerk appointment required' USING ERRCODE='WM403'; END IF;
+    RETURN c;
+END $$;
+
+CREATE FUNCTION webos_assets.utility_estimate(target uuid,cycle_id uuid,index_value numeric,reason text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; c webos_assets.utility_cycle; stored webos_assets.utility_reading;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    c:=webos_assets.utility_clerk(cycle_id,who);
+    SELECT * INTO stored FROM webos_assets.utility_reading WHERE id=target;
+    IF FOUND THEN
+        IF (stored.cycle,stored.kind,stored.reading,stored.note,stored.signer) IS DISTINCT FROM (cycle_id,'estimate',index_value,reason,who) THEN
+            RAISE EXCEPTION 'This reference already belongs to another meter reading' USING ERRCODE='WM409'; END IF;
+        RETURN jsonb_build_object('id',target);
+    END IF;
+    IF EXISTS(SELECT FROM webos_assets.utility_reading WHERE cycle=cycle_id) THEN
+        RAISE EXCEPTION 'The existing reading is retained. Record any correction through Field Service.' USING ERRCODE='WM409'; END IF;
+    IF target IS NULL OR index_value IS NULL OR index_value<c.opening OR index_value>1000000000000
+        OR index_value<>round(index_value,3) OR coalesce(length(btrim(reason)),0) NOT BETWEEN 1 AND 400 THEN
+        RAISE EXCEPTION 'Give an estimated closing index at or above the opening index and explain the estimate' USING ERRCODE='WM422'; END IF;
+    INSERT INTO webos_assets.utility_reading(id,cycle,kind,observed,reading,note,signer)
+    VALUES(target,cycle_id,'estimate',c.ends,index_value,reason,who);
+    RETURN jsonb_build_object('id',target);
+END $$;
+
+CREATE FUNCTION webos_assets.utility_visit_options(cycle_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); c webos_assets.utility_cycle:=webos_assets.utility_clerk(cycle_id,who);
+    m webos_assets.utility_meter;
+BEGIN
+    SELECT * INTO STRICT m FROM webos_assets.utility_meter WHERE id=c.meter;
+    RETURN coalesce((SELECT jsonb_agg(x) FROM webos_field_service.equipment_visit_candidates(m.business) x
+        WHERE (x->>'date')::date>=c.ends
+        AND NOT EXISTS(SELECT FROM webos_assets.service_visit v WHERE v.assignment=(x->>'id')::uuid)
+        AND NOT EXISTS(SELECT FROM webos_assets.utility_visit v WHERE v.assignment=(x->>'id')::uuid)),'[]');
+END $$;
+
+CREATE FUNCTION webos_assets.utility_assign_visit(cycle_id uuid,visit_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; c webos_assets.utility_cycle; picked jsonb; prior webos_assets.utility_visit;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4857,hashtext(visit_id::text));
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    c:=webos_assets.utility_clerk(cycle_id,who);
+    SELECT * INTO prior FROM webos_assets.utility_visit WHERE assignment=visit_id;
+    IF FOUND THEN
+        IF prior.cycle<>cycle_id OR prior.superseded_at IS NOT NULL THEN
+            RAISE EXCEPTION 'That visit belongs to another or superseded reading' USING ERRCODE='WM409'; END IF;
+        RETURN jsonb_build_object('assignment',visit_id);
+    END IF;
+    IF EXISTS(SELECT FROM webos_assets.utility_reading r WHERE (r.cycle,r.kind)=(cycle_id,'actual')) THEN
+        RAISE EXCEPTION 'The closing field reading has already been signed' USING ERRCODE='WM409'; END IF;
+    IF EXISTS(SELECT FROM webos_assets.utility_visit v JOIN webos_field_service.visit_assignment a ON a.id=v.assignment
+        WHERE v.cycle=cycle_id AND v.superseded_at IS NULL AND a.revoked_at IS NULL AND a.expires_at>clock_timestamp()) THEN
+        RAISE EXCEPTION 'Complete or revoke the current reading visit before replacing it' USING ERRCODE='WM409'; END IF;
+    SELECT v INTO picked FROM jsonb_array_elements(webos_assets.utility_visit_options(cycle_id)) v WHERE v->>'id'=visit_id::text;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Choose an assigned Field Service visit on or after the closing date' USING ERRCODE='WM409'; END IF;
+    UPDATE webos_assets.utility_visit SET superseded_at=clock_timestamp() WHERE cycle=cycle_id AND superseded_at IS NULL;
+    INSERT INTO webos_assets.utility_visit(assignment,cycle,worker,scheduled)
+        VALUES(visit_id,cycle_id,picked->>'worker',(picked->>'date')::date);
+    RETURN jsonb_build_object('assignment',visit_id);
+END $$;
+
+CREATE FUNCTION webos_assets.utility_sign(target uuid,cycle_id uuid,visit_id uuid,expected text,index_value numeric,observation text) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; v webos_assets.utility_visit; c webos_assets.utility_cycle; m webos_assets.utility_meter; prior webos_assets.utility_reading;
+    signed jsonb; accepted_ref bigint;
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_teams.actor('replace');
+    SELECT * INTO v FROM webos_assets.utility_visit x WHERE (x.assignment,x.cycle,x.worker)=(visit_id,cycle_id,who);
+    IF NOT FOUND OR v.superseded_at IS NOT NULL THEN
+        RAISE EXCEPTION 'Only the assigned meter reader can sign this visit' USING ERRCODE='WM403'; END IF;
+    SELECT * INTO STRICT c FROM webos_assets.utility_cycle WHERE id=cycle_id;
+    SELECT * INTO STRICT m FROM webos_assets.utility_meter WHERE id=c.meter;
+    SELECT * INTO prior FROM webos_assets.utility_reading r WHERE (r.cycle,r.kind)=(cycle_id,'actual');
+    IF FOUND THEN
+        IF (prior.id,prior.assignment,prior.request_revision,prior.reading,prior.note,prior.signer) IS DISTINCT FROM
+            (target,visit_id,expected,index_value,observation,who) THEN
+            RAISE EXCEPTION 'The field reading has already been signed' USING ERRCODE='WM409'; END IF;
+        RETURN (SELECT jsonb_build_object('id',prior.id,'fieldRevision',f.item::text||'.'||f.ordinal)
+            FROM webos_exchange.file_revision f WHERE f.revision=prior.field_revision);
+    END IF;
+    IF NOT webos_assets.utility_active(m) THEN
+        RAISE EXCEPTION 'The meter is inactive or its registered location changed' USING ERRCODE='WM409'; END IF;
+    IF target IS NULL OR expected IS NULL OR index_value IS NULL OR index_value<c.opening OR index_value>1000000000000
+        OR index_value<>round(index_value,3) OR coalesce(length(btrim(observation)),0) NOT BETWEEN 1 AND 400
+        OR v.scheduled>(clock_timestamp() AT TIME ZONE 'UTC')::date THEN
+        RAISE EXCEPTION 'Record the actual meter index and the observed condition on or after the visit date' USING ERRCODE='WM422'; END IF;
+    signed:=webos_field_service.complete_visit(m.business,visit_id,target,expected);
+    SELECT r.accepted INTO STRICT accepted_ref FROM webos_field_service.visit_receipt r
+        JOIN webos_exchange.file_revision f ON f.revision=r.accepted
+        WHERE (r.assignment,r.request_id)=(visit_id,utility_sign.target) AND f.item::text||'.'||f.ordinal=signed->>'acceptedRevision';
+    INSERT INTO webos_assets.utility_reading(id,cycle,kind,observed,reading,note,signer,assignment,field_revision,request_revision)
+    VALUES(target,cycle_id,'actual',v.scheduled,index_value,observation,who,visit_id,accepted_ref,expected);
+    RETURN jsonb_build_object('id',target,'fieldRevision',signed->>'acceptedRevision');
+END $$;
+
+CREATE FUNCTION webos_assets.utility_invoice_books(team uuid,who text,denomination text) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_object('id',f.id,'name',f.title,'revision',f.id::text||'.'||f.ordinal)
+        ORDER BY f.title,f.id),'[]') FROM webos_teams.project p
+    JOIN webos_accounting.route r ON (r.business,r.source_project)=(p.business,p.project)
+    JOIN webos_files.current_app_project f ON (f.subject,f.id)=(p.owner_subject,p.item)
+    WHERE (p.business,p.owner_subject,p.kind,r.source_book,r.purpose,f.codec)=(team,who,'invoicing',denomination,'invoice','invoicing/1-json-1')
+$$;
+
+CREATE FUNCTION webos_assets.utility_bill(reading_id uuid,item_id uuid,expected text,due_day date) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text; reading webos_assets.utility_reading; c webos_assets.utility_cycle; m webos_assets.utility_meter;
+    prior webos_assets.utility_invoice; old_estimate webos_assets.utility_invoice; old_location record;
+    edition record; accepted record; doc jsonb; bill jsonb; client_rows jsonb; path text[];
+    client_id text; customer_name text; issue_day date; charge numeric; line_name text;
+    invoice_id text:='utility-'||reading_id; invoice_number text:='U-'||upper(left(replace(reading_id::text,'-',''),12));
+BEGIN
+    PERFORM pg_advisory_xact_lock(4831,0);
+    who:=webos_files.actor_for('replace');
+    SELECT * INTO reading FROM webos_assets.utility_reading r WHERE r.id=reading_id;
+    c:=webos_assets.utility_clerk(reading.cycle,who);
+    SELECT * INTO STRICT m FROM webos_assets.utility_meter WHERE id=c.meter;
+    SELECT * INTO prior FROM webos_assets.utility_invoice i WHERE i.reading=reading_id;
+    IF FOUND THEN
+        IF (prior.clerk,prior.item) IS DISTINCT FROM (who,item_id) OR NOT EXISTS(
+            SELECT FROM webos_exchange.file_revision f CROSS JOIN LATERAL
+                webos_invoice.documents(webos_invoice.read_native(f.owner_subject,f.item,f.ordinal)) d
+            WHERE f.revision=prior.draft AND d.body->>'id'=prior.invoice AND d.body->>'dueDate'=due_day::text) THEN
+            RAISE EXCEPTION 'This reading has already been billed with different details' USING ERRCODE='WM409'; END IF;
+        RETURN jsonb_build_object('number',prior.number,'id',prior.invoice);
+    END IF;
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(webos_assets.utility_invoice_books(m.business,who,m.currency)) x
+        WHERE (x->>'id',x->>'revision')=(item_id::text,expected)) THEN
+        RAISE EXCEPTION 'Choose the current utility invoice book linked to Accounting in the tariff currency' USING ERRCODE='WM409'; END IF;
+    IF reading.kind='estimate' AND EXISTS(SELECT FROM webos_assets.utility_reading r WHERE (r.cycle,r.kind)=(c.id,'actual')) THEN
+        RAISE EXCEPTION 'The actual reading supersedes this estimate' USING ERRCODE='WM409'; END IF;
+    IF reading.kind='actual' THEN
+        SELECT i.* INTO old_estimate FROM webos_assets.utility_invoice i JOIN webos_assets.utility_reading r ON r.id=i.reading
+            WHERE (r.cycle,r.kind)=(c.id,'estimate') AND i.voided IS NULL;
+        IF FOUND AND (old_estimate.issued IS NOT NULL OR (old_estimate.clerk,old_estimate.item) IS DISTINCT FROM (who,item_id)) THEN
+            RAISE EXCEPTION 'Void the estimated invoice in its original Invoicing book before billing the corrected usage' USING ERRCODE='WM409'; END IF;
+    END IF;
+    issue_day:=(clock_timestamp() AT TIME ZONE 'UTC')::date;
+    customer_name:=webos_business.wallet_name(m.customer);
+    charge:=round((reading.reading-c.opening)*c.tariff_minor);
+    IF due_day IS NULL OR due_day<issue_day OR customer_name IS NULL OR charge NOT BETWEEN 1 AND 9007199254740991
+        OR (m.currency='JPY' AND mod(charge,100)<>0) THEN
+        RAISE EXCEPTION 'Choose a current due date and a positive charge in the tariff currency' USING ERRCODE='WM422'; END IF;
+    SELECT * INTO STRICT edition FROM webos_invoice.open_project(item_id,expected);
+    doc:=convert_from(edition.body,'UTF8')::jsonb;
+    IF old_estimate.invoice IS NOT NULL THEN
+        SELECT * INTO STRICT old_location FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=old_estimate.invoice;
+        doc:=jsonb_set(doc,ARRAY['backup','docs',old_location.year,(old_location.slot-1)::text],
+            old_location.body||jsonb_build_object('status','void','voidedOn',issue_day));
+    END IF;
+    IF EXISTS(SELECT FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=invoice_id OR d.body->>'number'=invoice_number) THEN
+        RAISE EXCEPTION 'The utility invoice reference is already used' USING ERRCODE='WM409'; END IF;
+    client_id:='utility-'||substr(m.customer,6);
+    client_rows:=doc#>'{backup,clients}';
+    IF NOT EXISTS(SELECT FROM jsonb_array_elements(client_rows) x WHERE x->>'id'=client_id) THEN
+        doc:=jsonb_set(doc,'{backup,clients}',client_rows||jsonb_build_array(jsonb_build_object('id',client_id,'name',customer_name)));
+    ELSIF EXISTS(SELECT FROM jsonb_array_elements(client_rows) x WHERE x->>'id'=client_id
+        AND (x->>'name' IS DISTINCT FROM customer_name OR x->>'deletedAt' IS NOT NULL)) THEN
+        RAISE EXCEPTION 'Restore the billing contact for this utility customer' USING ERRCODE='WM409'; END IF;
+    line_name:=CASE reading.kind WHEN 'estimate' THEN 'Estimated utility usage' ELSE 'Metered utility usage' END;
+    bill:=jsonb_build_object('id',invoice_id,'number',invoice_number,'kind','invoice','status','draft','clientId',client_id,
+        'currency',m.currency,'issueDate',issue_day,'dueDate',due_day,'reference','Utility reading '||reading_id,
+        'notes',m.address||E'\nMeter '||m.serial||E'\n'||c.starts||' to '||reading.observed||' · '||
+          trim_scale(c.opening)||' to '||trim_scale(reading.reading)||' '||m.unit||E'\n'||c.tariff_basis||E'\n'||reading.note,
+        'items',jsonb_build_array(jsonb_build_object('id','metered-quantity','name',line_name,
+            'qty',trim_scale(reading.reading-c.opening),'unit',m.unit,'rate',c.tariff_minor/100.0)),
+        'taxes','[]'::jsonb,'taxInclusive',false,'discountType','none','discountValue',0,'payments','[]'::jsonb);
+    IF (SELECT total FROM webos_invoice.amounts(bill)) IS DISTINCT FROM charge::bigint THEN
+        RAISE EXCEPTION 'The invoice must match the metered quantity and tariff' USING ERRCODE='WM409'; END IF;
+    path:=ARRAY['backup','docs',extract(year FROM issue_day)::integer::text];
+    doc:=jsonb_set(doc,path,coalesce(doc#>path,'[]')||jsonb_build_array(bill));
+    SELECT * INTO STRICT accepted FROM webos_invoice.save_project(item_id,edition.title,edition.revision,convert_to(doc::text,'UTF8'));
+    INSERT INTO webos_assets.utility_invoice(reading,clerk,item,invoice,client,number,draft)
+    VALUES(reading_id,who,item_id,invoice_id,client_id,invoice_number,
+        webos_exchange.reference(who,item_id,split_part(accepted.revision,'.',2)::bigint));
+    RETURN jsonb_build_object('number',invoice_number,'id',invoice_id);
+END $$;
+
+CREATE FUNCTION webos_assets.utility_line(doc jsonb) RETURNS jsonb
+LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_agg(jsonb_build_array(x->>'id',x->>'name',x->>'unit',(x->>'qty')::numeric,(x->>'rate')::numeric) ORDER BY n)
+    FROM jsonb_array_elements(doc->'items') WITH ORDINALITY v(x,n)
+$$;
+
+CREATE FUNCTION webos_assets.utility_accept_invoice() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE b webos_assets.utility_invoice; r webos_assets.utility_reading; m webos_assets.utility_meter; c webos_assets.utility_cycle;
+    doc jsonb; original jsonb; invoice jsonb; old_invoice jsonb; state text; ref bigint; paid numeric; billed_total bigint;
+BEGIN
+    IF NEW.codec IS DISTINCT FROM 'invoicing/1-json-1' OR NOT EXISTS(SELECT FROM webos_assets.utility_invoice existing
+        WHERE (existing.clerk,existing.item)=(NEW.subject,NEW.id)) THEN RETURN NEW; END IF;
+    doc:=webos_invoice.read_native(NEW.subject,NEW.id,NEW.ordinal);
+    FOR b IN SELECT * FROM webos_assets.utility_invoice i WHERE (i.clerk,i.item)=(NEW.subject,NEW.id) LOOP
+        SELECT * INTO STRICT r FROM webos_assets.utility_reading WHERE id=b.reading;
+        SELECT * INTO STRICT c FROM webos_assets.utility_cycle WHERE id=r.cycle;
+        SELECT * INTO STRICT m FROM webos_assets.utility_meter WHERE id=c.meter;
+        SELECT d.body INTO invoice FROM webos_invoice.documents(doc) d WHERE d.body->>'id'=b.invoice;
+        SELECT d.body INTO STRICT original FROM webos_exchange.file_revision f
+            CROSS JOIN LATERAL webos_invoice.documents(webos_invoice.read_native(f.owner_subject,f.item,f.ordinal)) d
+            WHERE f.revision=b.draft AND d.body->>'id'=b.invoice;
+        state:=invoice->>'status';
+        billed_total:=round((r.reading-c.opening)*c.tariff_minor)::bigint;
+        IF invoice IS NULL OR invoice->>'deletedAt' IS NOT NULL OR state NOT IN ('draft','sent','void')
+            OR b.issued IS NOT NULL AND state='draft' OR b.voided IS NOT NULL AND state<>'void'
+            OR (invoice->>'kind',invoice->>'clientId',invoice->>'currency',invoice->>'number',invoice->>'reference',
+                invoice->>'issueDate',invoice->>'dueDate',invoice->>'notes') IS DISTINCT FROM
+                ('invoice',b.client,m.currency,b.number,'Utility reading '||b.reading,
+                 original->>'issueDate',original->>'dueDate',original->>'notes')
+            OR webos_assets.utility_line(invoice) IS DISTINCT FROM webos_assets.utility_line(original)
+            OR (SELECT total FROM webos_invoice.amounts(invoice)) IS DISTINCT FROM billed_total
+            OR jsonb_typeof(invoice->'writeOff')='object' THEN
+            RAISE EXCEPTION 'Keep the utility invoice linked to its measured quantity, tariff and customer' USING ERRCODE='WM409'; END IF;
+        SELECT coalesce(sum(webos_invoice.minor_units(p->'amount',m.currency)),0) INTO paid
+            FROM jsonb_array_elements(invoice->'payments') p;
+        IF paid>billed_total OR paid<0 OR (state<>'sent' AND paid<>0) OR EXISTS(
+            SELECT FROM jsonb_array_elements(invoice->'payments') p
+            WHERE p->>'method' IN ('Bank transfer','Check') AND coalesce(btrim(p->>'note'),'')<>''
+            GROUP BY p->>'method',btrim(p->>'note') HAVING count(*)>1) THEN
+            RAISE EXCEPTION 'Keep payments within the utility balance and record each bank reference once' USING ERRCODE='WM409'; END IF;
+        IF r.kind='estimate' AND EXISTS(SELECT FROM webos_assets.utility_reading x WHERE (x.cycle,x.kind)=(c.id,'actual')) THEN
+            IF state='sent' AND b.issued IS NULL THEN
+                RAISE EXCEPTION 'Issue the corrected utility bill instead of the superseded estimate' USING ERRCODE='WM409'; END IF;
+            SELECT d.body INTO old_invoice FROM webos_invoice.documents(webos_invoice.read_native(NEW.subject,NEW.id,NEW.ordinal-1)) d
+                WHERE d.body->>'id'=b.invoice;
+            IF EXISTS(SELECT FROM jsonb_array_elements(invoice->'payments') p WHERE (p->>'amount')::numeric>0
+                AND NOT EXISTS(SELECT FROM jsonb_array_elements(old_invoice->'payments') earlier WHERE earlier=p)) THEN
+                RAISE EXCEPTION 'Record new installments on the corrected bill' USING ERRCODE='WM409'; END IF;
+        END IF;
+        IF state='sent' AND b.issued IS NULL THEN
+            ref:=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal);
+            UPDATE webos_assets.utility_invoice SET issued=ref WHERE reading=b.reading;
+        ELSIF state='void' AND b.voided IS NULL THEN
+            ref:=webos_exchange.reference(NEW.subject,NEW.id,NEW.ordinal);
+            UPDATE webos_assets.utility_invoice SET voided=ref WHERE reading=b.reading;
+        END IF;
+    END LOOP;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER zz_utility_accept_invoice AFTER INSERT ON webos_files.revision
+FOR EACH ROW WHEN (NEW.codec='invoicing/1-json-1') EXECUTE FUNCTION webos_assets.utility_accept_invoice();
+
+CREATE FUNCTION webos_assets.utility_bill_details(b webos_assets.utility_invoice,staff boolean) RETURNS jsonb
+LANGUAGE sql STABLE SET search_path=pg_catalog AS $$
+    SELECT jsonb_build_object('number',b.number,'invoice',b.invoice,'status',d.body->>'status','issue',d.body->>'issueDate',
+        'due',d.body->>'dueDate','total',total.total::text,'remaining',CASE WHEN b.voided IS NOT NULL THEN '0' ELSE
+            (total.total-coalesce(payments.paid,0))::text END,'payments',coalesce(payments.items,'[]'),
+        'issuedRevision',(SELECT f.item::text||'.'||f.ordinal FROM webos_exchange.file_revision f WHERE f.revision=b.issued),
+        'voidedRevision',(SELECT f.item::text||'.'||f.ordinal FROM webos_exchange.file_revision f WHERE f.revision=b.voided))
+    FROM (SELECT r.ordinal FROM webos_files.revision r WHERE (r.subject,r.id,r.codec)=(b.clerk,b.item,'invoicing/1-json-1')
+        ORDER BY r.ordinal DESC LIMIT 1) latest
+    CROSS JOIN LATERAL webos_invoice.documents(webos_invoice.read_native(b.clerk,b.item,latest.ordinal)) d
+    CROSS JOIN LATERAL webos_invoice.amounts(d.body) total
+    LEFT JOIN LATERAL (SELECT sum(webos_invoice.minor_units(p->'amount',d.body->>'currency')) AS paid,
+        jsonb_agg(jsonb_build_object('id',p->>'id','number',p->>'number','date',p->>'date',
+            'amount',webos_invoice.minor_units(p->'amount',d.body->>'currency')::text,'method',p->>'method','reference',p->>'note',
+            'accountingRevision',CASE WHEN staff THEN delivery.item::text||'.'||delivery.ordinal END) ORDER BY n) AS items
+        FROM jsonb_array_elements(d.body->'payments') WITH ORDINALITY q(p,n)
+        LEFT JOIN webos_teams.project tp ON (tp.owner_subject,tp.item)=(b.clerk,b.item)
+        LEFT JOIN webos_accounting.route route ON (route.business,route.source_project,route.source_book,route.purpose)=
+            (tp.business,tp.project,d.body->>'currency','invoice')
+        LEFT JOIN webos_accounting.source_decision decision ON (decision.route,decision.source_key)=
+            (route.route,'receipt:'||b.invoice||':'||(p->>'id'))
+        LEFT JOIN webos_accounting.delivery delivery ON delivery.event=decision.canonical) payments ON true
+    WHERE d.body->>'id'=b.invoice
+$$;
+
+CREATE FUNCTION webos_assets.utility_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read');
+BEGIN
+    RETURN jsonb_build_object('towns',coalesce((SELECT jsonb_agg(jsonb_build_object('id',t.id,'name',t.name) ORDER BY t.name)
+        FROM webos_business.workspace w JOIN webos_teams.business t ON t.id=w.business
+        WHERE webos_assets.utility_staff(t.id,who)),'[]'),
+        'meters',coalesce((SELECT jsonb_agg(jsonb_build_object('id',m.id,'address',m.address,'serial',m.serial,'town',t.name)
+        ORDER BY t.name,m.address,m.serial) FROM webos_assets.utility_meter m JOIN webos_teams.business t ON t.id=m.business
+        WHERE webos_assets.utility_staff(m.business,who) OR m.customer=who AND EXISTS(
+            SELECT FROM webos_assets.utility_cycle c JOIN webos_assets.utility_reading r ON r.cycle=c.id
+            JOIN webos_assets.utility_invoice i ON i.reading=r.id WHERE c.meter=m.id AND i.issued IS NOT NULL)),'[]'));
+END $$;
+
+CREATE FUNCTION webos_assets.utility_open(target uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_files.actor_for('read'); m webos_assets.utility_meter; staff boolean; active boolean;
+BEGIN
+    SELECT * INTO m FROM webos_assets.utility_meter WHERE id=target;
+    staff:=webos_assets.utility_staff(m.business,who);
+    IF m.id IS NULL OR (NOT staff AND (m.customer IS DISTINCT FROM who OR NOT EXISTS(
+        SELECT FROM webos_assets.utility_cycle c JOIN webos_assets.utility_reading r ON r.cycle=c.id
+        JOIN webos_assets.utility_invoice i ON i.reading=r.id WHERE c.meter=m.id AND i.issued IS NOT NULL))) THEN
+        RAISE EXCEPTION 'This utility account is unavailable to you' USING ERRCODE='WM403'; END IF;
+    active:=staff AND webos_assets.utility_active(m);
+    RETURN jsonb_build_object('id',m.id,'address',m.address,'serial',m.serial,'unit',m.unit,'currency',m.currency,'staff',staff,'active',active,
+        'customer',webos_business.wallet_name(m.customer),'original',(SELECT f.item::text||'.'||f.ordinal FROM webos_exchange.file_revision f WHERE f.revision=m.original),
+        'books',CASE WHEN staff THEN webos_assets.utility_invoice_books(m.business,who,m.currency) ELSE '[]'::jsonb END,
+        'cycles',coalesce((SELECT jsonb_agg(jsonb_build_object('id',c.id,'starts',c.starts,'ends',c.ends,
+          'opening',trim_scale(c.opening)::text,'tariff',c.tariff_minor::text,'basis',c.tariff_basis,'assigned',assigned.fact,
+          'readings',coalesce(history.readings,'[]'::jsonb)) ORDER BY c.starts DESC)
+        FROM webos_assets.utility_cycle c
+        LEFT JOIN LATERAL (SELECT jsonb_build_object('id',v.assignment,'date',v.scheduled,'worker',webos_business.wallet_name(v.worker),
+            'current',a.revoked_at IS NULL AND a.expires_at>clock_timestamp()) AS fact
+            FROM webos_assets.utility_visit v JOIN webos_field_service.visit_assignment a ON a.id=v.assignment
+            WHERE v.cycle=c.id AND v.superseded_at IS NULL AND staff) assigned ON true
+        LEFT JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object('id',r.id,'kind',r.kind,'date',r.observed,'index',trim_scale(r.reading)::text,
+            'usage',trim_scale(r.reading-c.opening)::text,'amount',round((r.reading-c.opening)*c.tariff_minor)::text,'note',r.note,
+            'by',webos_business.wallet_name(r.signer),'fieldRevision',f.item::text||'.'||f.ordinal,
+            'bill',CASE WHEN i.reading IS NOT NULL AND (staff OR i.issued IS NOT NULL) THEN webos_assets.utility_bill_details(i,staff) END)
+            ORDER BY r.signed_at,r.id) AS readings
+            FROM webos_assets.utility_reading r LEFT JOIN webos_assets.utility_invoice i ON i.reading=r.id
+            LEFT JOIN webos_exchange.file_revision f ON f.revision=r.field_revision WHERE r.cycle=c.id) history ON true
+        WHERE c.meter=m.id AND (staff OR EXISTS(SELECT FROM webos_assets.utility_reading r JOIN webos_assets.utility_invoice i ON i.reading=r.id
+            WHERE r.cycle=c.id AND i.issued IS NOT NULL))),'[]'));
+END $$;
+
+CREATE FUNCTION webos_assets.utility_reader_list() RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE who text:=webos_teams.actor('read');
+BEGIN
+    RETURN coalesce((SELECT jsonb_agg(jsonb_build_object('assignment',v.assignment,'cycle',v.cycle,'address',m.address,
+        'date',v.scheduled,'serial',m.serial,'revision',f->>'revision','acceptedRevision',f->>'acceptedRevision')
+        ORDER BY v.scheduled,m.address,v.assignment)
+        FROM webos_assets.utility_visit v JOIN webos_assets.utility_cycle c ON c.id=v.cycle
+        JOIN webos_assets.utility_meter m ON m.id=c.meter
+        JOIN LATERAL jsonb_array_elements(webos_field_service.my_visits()) f ON f->>'assignment'=v.assignment::text
+        WHERE v.worker=who AND v.superseded_at IS NULL),'[]');
+END $$;
+
+CREATE FUNCTION webos_assets.utility_reader_open(visit_id uuid) RETURNS jsonb
+LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
+DECLARE task jsonb; c webos_assets.utility_cycle; m webos_assets.utility_meter;
+BEGIN
+    SELECT x INTO task FROM jsonb_array_elements(webos_assets.utility_reader_list()) x WHERE x->>'assignment'=visit_id::text;
+    IF NOT FOUND THEN RAISE EXCEPTION 'This reading visit is unavailable to your account' USING ERRCODE='WM403'; END IF;
+    SELECT * INTO STRICT c FROM webos_assets.utility_cycle WHERE id=(task->>'cycle')::uuid;
+    SELECT * INTO STRICT m FROM webos_assets.utility_meter WHERE id=c.meter;
+    RETURN task||jsonb_build_object('opening',trim_scale(c.opening)::text,'starts',c.starts,'ends',c.ends,'unit',m.unit,
+        'readings',coalesce((SELECT jsonb_agg(jsonb_build_object('kind',r.kind,'index',trim_scale(r.reading)::text,'date',r.observed,
+            'note',r.note) ORDER BY r.signed_at) FROM webos_assets.utility_reading r WHERE r.cycle=c.id),'[]'));
+END $$;
+
+REVOKE ALL ON FUNCTION webos_assets.utility_staff(uuid,text),webos_assets.utility_options(uuid,uuid,text),
+    webos_assets.utility_register(uuid,uuid,uuid,text,text,text,text,text,text),webos_assets.utility_active(webos_assets.utility_meter),
+    webos_assets.utility_period(uuid,uuid,date,date,numeric,bigint,text),webos_assets.utility_clerk(uuid,text),
+    webos_assets.utility_estimate(uuid,uuid,numeric,text),webos_assets.utility_visit_options(uuid),webos_assets.utility_assign_visit(uuid,uuid),
+    webos_assets.utility_sign(uuid,uuid,uuid,text,numeric,text),webos_assets.utility_invoice_books(uuid,text,text),
+    webos_assets.utility_bill(uuid,uuid,text,date),webos_assets.utility_line(jsonb),webos_assets.utility_accept_invoice(),
+    webos_assets.utility_bill_details(webos_assets.utility_invoice,boolean),webos_assets.utility_list(),webos_assets.utility_open(uuid),
+    webos_assets.utility_reader_list(),webos_assets.utility_reader_open(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION webos_assets.utility_options(uuid,uuid,text),
+    webos_assets.utility_register(uuid,uuid,uuid,text,text,text,text,text,text),
+    webos_assets.utility_period(uuid,uuid,date,date,numeric,bigint,text),webos_assets.utility_estimate(uuid,uuid,numeric,text),
+    webos_assets.utility_visit_options(uuid),webos_assets.utility_assign_visit(uuid,uuid),webos_assets.utility_sign(uuid,uuid,uuid,text,numeric,text),
+    webos_assets.utility_bill(uuid,uuid,text,date),webos_assets.utility_list(),webos_assets.utility_open(uuid),webos_assets.utility_reader_list(),
+    webos_assets.utility_reader_open(uuid) TO :"files_role";
+
+COMMIT;
