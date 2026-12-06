@@ -23,7 +23,8 @@ export function mount(host) {
     const {installPublicWorks}=await import('./public-works.mjs');
     installPublicWorks(view,context,controller.signal,host,true);
     const {installEquipmentService}=await import('./equipment-service.mjs');
-    installEquipmentService(view,context,controller.signal,true);
+    const equipment=installEquipmentService(view,context,controller.signal,true);
+    if (host.w.recordContext?.plan) equipment.open(host.w.recordContext.plan);
     const {installWarrantyCallbacks}=await import('./warranty-callbacks.mjs');
     installWarrantyCallbacks(view,context,controller.signal,'assets');
     const {installTeamProjects}=await import('./team-projects.mjs');
